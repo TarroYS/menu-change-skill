@@ -1,5 +1,165 @@
 # Changelog
 
+## v4.6 — nothing the system lists is left out, nothing in the report is lost (2026-11-18)
+
+Three things teammates reported, all confirmed on the real exports in the maintainer's Downloads:
+
+1. the report missed dishes, sometimes a whole dish group;
+2. (the maintainer's worry) other things could be missing too;
+3. Part 2 did not apply some changes that were in the Excel.
+
+### 1. Dishes and dish groups missing from the report
+
+**How the system reads a price** (the maintainer, 2026-11-18): $0.00 is a price — the item is available,
+at no charge. NO value means the item is not listed. Everything below follows that rule.
+
+**Cause.** action1 kept a dish only if it was in a dish group, had a price, and had "exactly one root row".
+In a real export a dish with an availability entry has a second row that repeats its root id. That is the
+same dish, not a duplicate. So every dish with such an entry was dropped: one that is switched off
+("unavailable all day"), one closed only for some dates (a holiday — and it stayed missing after the dates
+had passed), and one with a time window such as lunch hours only. A dish group whose dishes
+all carry one disappeared whole. Priced dishes in no dish group were dropped too. (Dishes with no value in
+any size were left out as well — that part was right: the system does not list them.) On the real
+exports: R85325 missed 9 priced dishes (6 switched off — e.g. four "… with Snow Pea Pods" — and 3
+"Party Platter" rows in no dish group), China Village 1 ("Blue Cheese", $0.00, switched off, in no dish
+group), R83807 1, ER87669 none (its 116 left-out dishes have no value in any size).
+
+**Now.**
+- Dish Item lists every dish the system lists. A dish with no value in any size — on none of its rows,
+  and no other dish of that name priced — is left out, as before; a $0.00 dish is listed. A dish is one
+  root id; its cells show its FIRST row (the row Part 2 writes). A price on a later row of the dish —
+  another version, or a continuation row — is named in the dish's hover note, never put in a cell.
+- Live dishes come first in their dish group, in the same order as before. A priced dish in no dish group
+  is live too: it is listed last, under `(not in a dish group)`, and compared with the paper like any
+  other (maintainer's decision). price_inference never guesses among them: `(not in a dish group)` is a
+  label, not a family (two such dishes at the same old price share no dish group).
+- Dishes that are not live follow, as grey rows: switched off (no dates, or all seven days; also when
+  every dish group that lists the dish is switched off). Rare: no price on the dish's own row while another
+  version or namesake has one — grey too (`no price`), so it is not hidden. The name carries a note saying
+  why. (Switched-off dishes stay listed — maintainer's decision.)
+- A printed dish that the system has with no value in any size (so it is not on Dish Item) keeps its P1 row,
+  and the row now says so: it is not a new dish — its price goes in Notes → Wonka (never "add it" as a
+  second dish of that name, which Part 2 could not reach).
+- A time window, or a closure for some dates ("unavailable all day" with a start and / or end date — one day
+  or a range, past or future), leaves a dish live: a normal row, compared with the paper, with a hover note.
+- The paper is matched against the live dishes exactly as before. A printed name that fits a dish that is
+  not live is only a HINT: nothing is written on the grey row, and the printed item keeps its P1 row
+  exactly as before (its Notes name the not-live dish). Questionnaire **P-OFF** names each such dish,
+  every printed item it may be (with section, prices and P1 row), and what to do for each reason it is
+  not live. Also flagged there: a printed name that equals a not-live dish but was compared with a live
+  one by the loose substring rule ("Egg Roll" → live "Vegetable Egg Roll").
+  (A first version of this change wrote the paper prices on the grey row. The independent review showed,
+  on the real ER87669, that generic not-live names — "Chicken", "Steak", "Shrimp" — then swallowed printed
+  items and lost a price. Hints only, now.)
+- Dishes that are not live stay out of the match rate, and nothing is ever inferred for them.
+- A name used by two different dishes, or a dish with several versions, is listed once and says so.
+
+### 2. Other things that were missing
+
+- **Modifier groups attached to a single dish, or to nothing** (ER87669: "Select Special Roll",
+  "California Roll Substitution" — 70 priced modifiers), and **modifiers in no group** ("Add Avocado"
+  $1.50) were on no tab. They are on Modifier Summary now.
+- **Modifiers at $0.00** were left off Modifier Summary on purpose. They are listed now, as ordinary
+  visible rows after the priced ones (maintainer's decision: no fold, no label row), so a price can be
+  typed on them. A modifier with no value in any size is not listed (the system does not list it), as
+  before; one whose first row has no value but whose namesake has one is listed (empty cells).
+- **Price rules.** Every modifier_rule / dish_rule row that carries a price is on a new grey tab,
+  **Price Rules** (reference). A rule sets a price in one case — a dish, a size, "With …" — and stands
+  over the modifier's own price. Modifier Summary has a `Price rules` column linking to them. Rules that
+  are on the Modifier Rule tab say so; the others are changed through Notes → Wonka on their row. A cell
+  typed over on this tab turns red at once and Part 2 reports it (it never applies it).
+- Sizes were checked too: no priced size of a listed dish was missing on the four real exports.
+
+**The guard: `report_check.py`** (new, the last Part 1 step). It reads the raw on its own, with no code
+shared with action1, and checks the finished report: every dish with a price under each of its groups,
+every dish price, every dish code, every modifier with a price and its prices, every priced rule row and
+the price the Price Rules tab shows for it (a dish or modifier with no value is not expected — only noted
+when the report lists it anyway); that the grey rows are exactly the dishes that are not live (both ways); and that
+what the sheets show is what their hidden copies say (names, prices, codes; no row or tab hidden). It
+writes a SYSTEM CHECK block into the Summary tab. Exit 1 means something in the system is not in the
+report: the report must not be uploaded. Exit 2 means it could not check (a wrong path, not a raw, no dish
+found) — never a pass. On reports made by v4.5.1 it fails and names the missing items. The stop hook
+(`hooks/menu_change_done_gate.py`) now also requires it to have run, and its message says what to do
+when it keeps failing.
+
+### 3. Changes in the Excel that Part 2 did not apply
+
+Part 2 applied every plain change on the four real menus (2,489 changes, none dropped). The losses were
+in the corners — each one now either applied or reported, never silent:
+
+- **A crash.** A Modifier Summary price typed in a size column the restaurant does not use ended action5
+  with `KeyError: 'row'` (exit 1). Fixed; the cell is reported.
+- **Emptied cells** were skipped without a word, on every tab (Dish Item, Modifier Summary, Dish Code,
+  Modifier Rule, Fried Specialty). They still change nothing (only `x` removes a price or code), but each
+  is reported — and when the item's other row or the rule's other tab carries a typed value, that value is
+  written and the line says so.
+- **A dish under two groups** with something that is not a price (or an emptied cell) on one copy: the
+  cell was reported as ignored, yet Part 1's price from the other copy was written. Now that size is
+  held, as for a single-row dish. A real edit on another copy still wins.
+- **Fried Specialty FULL PRICE table.** It is for reference, and it is the first table on the tab. A price
+  typed there was ignored silently. Now the cell turns red at once, Part 2 reports it and holds its rule
+  (also when the Modifier Rule tab was deleted).
+- **A shared Fried Specialty column** (`A / B`, v4.5.1): a refused cell there now holds every side in it.
+  Before, Part 1's price was written for each although the report said "ignored".
+- **The Price Rules tab and the raw `Modifier` tab** (the system data behind Modifier Summary, visible when
+  compare built no tabs): a cell typed there is never read — now each one is reported.
+- **Deleted columns and rows.** A size column deleted from Dish Item lost Part 1's changes in it silently;
+  a Modifier Rule row deleted while the Fried Specialty tab still showed Part 1's change, the same. Both
+  are reported now (held). A priced dish with no row in the report (a deleted row, or new since Part 1) is
+  named — never one with no value, which Part 1 leaves out. A size the live menu no longer has: Part 1's change for it is reported.
+- **Notes.** A note in Modifier Summary's `Notes` column, on the Price Rules tab, or in a column the
+  specialist added is handed to Wonka. Before, only Questionnaire and Fried Specialty notes were read.
+- **Renamed or added rows** are reported as rows Part 1 did not make (their prices are not applied).
+- **A modifier that a price rule also prices** — a rule that names the item, or one for its whole modifier
+  group. Changing it on Modifier Summary does not change the rule, so some customers kept paying the old
+  price. Each such rule is now listed for Wonka to settle.
+- `out_is_enabled` changed — or emptied — on the Modifier Rule tab is reported (Part 2 never switches a
+  rule). A second version of a dish, or a later row with its own prices, is never written: said in a NOTE.
+- A struck dish that was already not live at Part 1 says so (a live one with a note does not).
+
+**The guard: `part2_check.py`** (new, right after to-tsv, before the draft is staged). It lists every
+instruction in the edited report on its own, with no code shared with action4 / action5 / apply, and
+looks at the patched TSVs. Each instruction must be there, or part2_summary.json must give a reason about
+that very value (a cell refused or emptied on another copy never excuses a valid edit that did not land).
+Every price or code that changed must be one the report asked for, and no other cell of dish_item /
+modifier_item / modifier_rule may change. Exit 1 means a change is unaccounted for: the draft must not be
+staged. Exit 2 means it could not check — a report made before v4.4 (cont. 3) (no hidden baselines; most
+reports from July–September 2026), a wrong path, a renamed header: tell the user, stage only on their OK.
+A new action5 / apply run drops the previous verdict, so an old OK is never shown for a new output.
+
+**Behaviour changes — held now, applied by v4.5.1** (safe defaults: hold and ask):
+1. a dish under two groups, one copy emptied or holding a non-price, the other copy untouched with a
+   Part 1 change: the size is held (v4.5.1 wrote Part 1's price);
+2. a Fried Specialty price-table cell emptied while its Modifier Rule row is an untouched Part 1 change:
+   held;
+3. a price typed into FULL PRICE (reports made by this version): its rule is held;
+4. a refused or emptied cell in a shared Fried Specialty column: every side in it is held (this closes
+   the v4.5.1 gap);
+5. the gate: `part2_check.py` exit 1 or 2 means do not stage without asking.
+
+### Checked
+
+- Before release (2026-12-16) the maintainer reported that dishes closed for some dates go missing. On real
+  dated rows (R83807's older dish tab, 6 dishes) v4.5.1 drops all 6 and v4.6 lists all 6 as live. The holiday
+  method (an undated `available_all_day` row plus the dated close) on every dish of a dish group: v4.5.1 loses
+  the whole group; v4.6 compares it as usual and Part 2 writes the prices without touching those rows.
+- New suite `tests/completeness` (92 checks); 20 more in `tests/fried_specialty` (50) and 1 in
+  `tests/edits` (68). All suites: 475 checks with both real files, ALL CHECKS OK. Each fix reverted on its
+  own makes a check fail (128 single reverts, all caught).
+- Three independent reviews (Part 1, Part 2, and one of the inclusion rule after the maintainer's price
+  rule) and a docs-vs-code review; every finding fixed or listed as an open question in HANDOFF §6. The
+  last one found a namesake priced only on a later row of its own id dropped by action1 (report_check
+  caught it), a modifier namesake judged on its first row only, and the misleading "add it" on a printed
+  dish the system has without a price — all fixed, each pinned by a check.
+- The four real exports, same paper as before: every row v4.5.1 showed is unchanged, cell for cell; the
+  new report only adds rows (R85325: 9 dishes, China Village: 1, R83807: 1, ER87669: none; and the $0.00
+  modifiers on Modifier Summary). `report_check.py` passes on all four; on the old reports it fails.
+- Part 2 on the four real menus and on the two reports Wonka made in production (R70021, R70102), with
+  simulated specialist edits, sorting, rule-tab edits, awkward input and a live menu that moved:
+  `part2_check.py` finds every change applied or reported, and an independent ledger agrees.
+- The 214 real reports in Downloads through specialist_requests + action4, old vs new: identical, apart
+  from the new keys.
+
 ## v4.5.1 — Fried Specialty: sides at the same price share a column (2026-10-21)
 
 - On the Fried Specialty tab, side columns that hold the same price on every row merge into one

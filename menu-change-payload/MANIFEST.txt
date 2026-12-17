@@ -12,7 +12,8 @@ the same behaviour as native CLI verbs — see APPROVAL.md "Standing intent"):
   setup.sh — set2 (EOL-identical to lean after CRLF strip).
 
 HOOK: hooks/menu_change_done_gate.py is set2 + approved union patch
-(require price_inference.py in the P1 stop-gate + list it in BLOCK_REASON).
+(require price_inference.py in the P1 stop-gate + list it in BLOCK_REASON)
++ v4.6: require report_check.py too.
 
 v4.3 AMENDMENT (Party Tray) — deliberate maintainer edit to locked scripts.
 The fidelity lock still applies at RUN time to these new bytes. Changed:
@@ -130,3 +131,40 @@ maintainer edit. Changed: scripts/modifier_rule_pricing.py (side columns that
 hold the same price on every row share one column on the Fried Specialty tab;
 apply writes a price typed there to each side in it). Unchanged: everything
 else. See ../CHANGELOG.md.
+
+v4.6 AMENDMENT (nothing left out, nothing lost, 2026-11-18) — deliberate
+maintainer edit to locked scripts. The fidelity lock still applies at RUN time
+to these new bytes. New:
+  scripts/report_check.py (Part 1, last step: the raw against the finished
+  report, on its own — exit 1 when anything in the system is missing),
+  scripts/part2_check.py (Part 2, after to-tsv: every instruction of the
+  edited report against the patched TSVs, on its own — exit 1 when a change is
+  unaccounted for).
+Changed:
+  scripts/action1_raw_to_2a.py (every dish the system lists: $0.00 is a
+  price, no value = not listed; a dish = one root id, an availability row is
+  the same dish; a priced dish in no dish group is live; dish_status +
+  price_rules tabs; every modifier group / priced item; a dish's cells = its
+  first row, later rows / other versions in the note; a switched-off dish
+  group),
+  scripts/action2_ocr_to_2b_0625v2.py (live dishes first; a not-live dish
+  only a hint → 'Not Live Matches', the item keeps its P1 row),
+  scripts/action3_compare_and_merge.py (grey rows, P-OFF, Modifier Summary
+  $0.00 rows after the priced ones + Price rules column, Price Rules tab with
+  hidden baselines + red rule),
+  scripts/price_inference.py (dishes not live left out),
+  scripts/modifier_rule_pricing.py (FULL PRICE baselines + red rule, emptied
+  cells, enabled flags, a shared column holds every side, a deleted Modifier
+  Rule row, Price Rules marks, the NEXT STEP banner names part2_check),
+  scripts/action4_apply_modifier_changes.py (emptied cells, rows Part 1 did
+  not make), scripts/action5_to_raw_gsheet.py (the KeyError 'row' crash, a
+  refused / emptied copy holds the size, cleared_cells incl. Dish Code,
+  rule_followups incl. group rules, an availability row is not a twin, a
+  deleted size column, a lost live size, rows_missing, versions / later rows),
+  scripts/specialist_requests.py (other notes, rows Part 1 did not make,
+  cells typed on the Price Rules tab), scripts/part2_report.py,
+  hooks/menu_change_done_gate.py (report_check.py must have run),
+  references/price-inference.md, ../menu-change-workflow-part1.md / part2.md.
+Unchanged: wsheet_xlsx_bridge, crop_section, ocr_sanity_check,
+  price_queue_gate, setup.sh, cuisine modules, ocr-prompt.md.
+See ../CHANGELOG.md.

@@ -164,9 +164,10 @@ HEADER_FILL = PatternFill('solid', fgColor='D9E1F2')
 HEADER_FONT = Font(bold=True, size=11)
 
 INF_TAB = 'Price Inference'
+NO_GROUP = '(not in a dish group)'      # action1's label for dishes in no dish group (keep in sync)
 S_SENTINEL = 'AUTO-INFERENCE (price_inference.py)'
 CANON_ORDER = ['Summary', 'Dish Item', 'Questionnaire', INF_TAB,
-               'Modifier Summary', 'Modifier Rule', 'Fried Specialty', 'Dish Code']
+               'Modifier Summary', 'Modifier Rule', 'Fried Specialty', 'Dish Code', 'Price Rules']
 
 
 def _parse(val) -> Optional[float]:
@@ -1491,11 +1492,45 @@ def main():
             if len(r) > 3 and r[3]:
                 # "Diet Shrimp w/ Broccoli (Steamed)" → "shrimp with broccoli"
                 opts['p1_healthy'].setdefault(_healthy_base(str(r[3])), str(r[3]).strip())
+    # Dishes that are in the system but not live (action1 'dish_status': switched
+    # off) are never guessed for and never a donor:
+    # their rows are blanked for the analysis (row numbers stay as in the report).
+    off_dishes = set()
+    if 'dish_status' in wb_2a.sheetnames:
+        st_rows = list(wb_2a['dish_status'].iter_rows(values_only=True))
+        shdr = [str(c).strip() if c else '' for c in st_rows[0]] if st_rows else []
+        if 'Dish Name' in shdr and 'Live' in shdr:
+            dn, lv = shdr.index('Dish Name'), shdr.index('Live')
+            off_dishes = {str(r[dn]).strip() for r in st_rows[1:]
+                          if r and len(r) > max(dn, lv) and r[dn] and str(r[lv] or '').strip().lower() == 'no'}
     wb_2a.close()
     wb_2b.close()
     if not rows_2a:
         print('ERROR: Menu Preview price tab is empty.')
         return 2
+    # Dishes in no dish group (action1 lists them, live, under NO_GROUP) are no
+    # family: whatever shares that label shares no dish group — never guessed for
+    # from each other, never a donor (the paper is still compared with them).
+    hdr0 = [str(c).strip() if c else '' for c in rows_2a[0]]
+    nci = hdr0.index('Dish Name:Primary') if 'Dish Name:Primary' in hdr0 else 1
+    gci = hdr0.index('Dish Group') if 'Dish Group' in hdr0 else 0
+    skipped_rows = skipped_loose = 0
+    for ri in range(1, len(rows_2a)):
+        r = rows_2a[ri]
+        off_ = len(r) > nci and r[nci] and str(r[nci]).strip() in off_dishes
+        loose_ = len(r) > gci and r[gci] is not None and str(r[gci]).strip() == NO_GROUP
+        if off_ or loose_:
+            rows_2a[ri] = tuple([None] * len(r))
+            if ri < len(rows_2b):
+                rows_2b[ri] = tuple([None] * len(rows_2b[ri]))
+            skipped_rows += bool(off_)
+            skipped_loose += bool(loose_ and not off_)
+    if skipped_rows:
+        print(f'  Not live in the system (switched off / no price on its own row): {skipped_rows} row(s) '
+              f'left out of the inference — never guessed for, never a donor.')
+    if skipped_loose:
+        print(f"  In no dish group ('{NO_GROUP}'): {skipped_loose} row(s) left out of the inference — "
+              f"no family to infer from (the paper is still compared with them).")
 
     records, stats, var_cols, trays = analyze(rows_2a, rows_2b, opts)
 

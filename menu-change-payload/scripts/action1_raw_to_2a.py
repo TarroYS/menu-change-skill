@@ -31,19 +31,45 @@ What it does:
       - side_rules tab: dishes with priced dish-level modifier_rule rows (side
         combos). action2 warns when the OCR JSON reads such a dish without a
         multi-column (side_pricing) table — no Fried Specialty tab otherwise.
+      - dish_status tab: the dishes that are not live (switched off) and those
+        with limited hours or a note — see Inclusion rules.
+      - price_rules tab: every priced modifier_rule / dish_rule row.
 
-Inclusion rules (discovered by reverse-engineering the Raw Excel 1 → Excel 2a relationship):
-    Price tab items must:
-      1. Exist in the dish_group tab (have a group assignment)
-      2. Have exactly 1 root row in dish_item tab (no duplicates)
-      3. Have at least 1 non-empty price in any variant column
+Inclusion rules (2026-11-18 — nothing the system lists is left out):
+    How the system reads a price: $0.00 is a price (the item is available, at
+    no charge); NO value means the item is not listed. So:
 
-    Modifier tab:
-      - Side choice groups (any group starting with "Select ") are replicated per dish_group
-      - Other modifier groups appear once as standalone sections
-      - Standalone groups must be referenced in dish_group tab
-      - Modifier items must have at least 1 non-empty price
-      - Orphan modifiers (not in any group but have prices) appear at the end
+    Price tab: every dish_item of the raw that has a price gets a row.
+      - A dish is one root id. A second row repeating that root id (it carries
+        an availability entry: "unavailable all day", a time window …) is the
+        same dish, not a duplicate. (Until v4.5.1 such a dish was dropped: it
+        had "two root rows".)
+      - A dish with no value in any size — on none of its rows, and no other
+        dish of that name priced — is not listed (the system does not list it;
+        v4.5.1 left it out too). A $0.00 dish is listed like any other.
+      - Live dishes (at least one price, not switched off) come first in their
+        dish group, reverse-alphabetical, as before. A priced dish in no dish
+        group is live too: it is listed at the end under '(not in a dish
+        group)' and compared with the paper like the others.
+      - Dishes that are NOT live follow them in the same dish group: switched
+        off ("unavailable all day", no dates; or every dish group that lists
+        it is). Rare: no price on the row Part 2 writes while another version /
+        dish of that name has one ('no price').
+      - The 'dish_status' tab says why each of those is not live; action2
+        matches the paper against live dishes first, action3 shows them grey
+        and price_inference leaves them alone.
+
+    Modifier tab: every modifier group and every modifier item with a price.
+      - Side choice groups (any group starting with "Select ") are replicated
+        per dish_group that refers to them
+      - Other modifier groups appear once as standalone sections — also a
+        group attached only to single dishes, or to nothing
+      - $0.00 items are listed; an item with no value in any size is not
+        (the system does not list it), as in v4.5.1
+      - Orphan modifiers (in no modifier group) appear at the end
+
+    'price_rules' tab: every modifier_rule / dish_rule row that carries a
+    price (they set a price in one case — a dish, a size, "With …").
 
     All items within a section are sorted reverse-alphabetically.
 
@@ -84,6 +110,18 @@ BY_ITSELF_ALIASES = {'by itself', 'plain', 'no rice', 'no side'}
 
 HEADER_FILL = PatternFill('solid', fgColor='D9E1F2')
 HEADER_FONT = Font(bold=True, size=11)
+
+# Dishes in no dish group are listed under this label (keep in sync with
+# action3 / report_check).
+NO_GROUP = '(not in a dish group)'
+# why a dish is not live (dish_status tab, column 'Status')
+ST_UNAVAILABLE = 'unavailable'
+ST_NO_PRICE = 'no price'            # only when another version / dish of the name has a price (see _has_price)
+ST_LIMITED = 'limited availability'
+ST_TWIN = 'name used by several dishes'
+ST_VERSIONS = 'several versions'
+ST_LATER = 'prices on a later row'
+AVAIL_KEYS = ('day_of_week', 'kind', 'start_time', 'end_time', 'start_date', 'end_date', 'reason')
 
 
 # ── Helpers ────────────────────────────────────────────────────────
@@ -218,6 +256,61 @@ def _is_by_itself(name: str) -> bool:
     return re.sub(r'\s+', ' ', s).strip() in BY_ITSELF_ALIASES
 
 
+def _root_id(row) -> str:
+    """The row's root id (the JSON in column 0), or '' for a continuation row."""
+    val = str(row[0]).strip() if row and row[0] else ''
+    return val if val.startswith('{') else ''
+
+
+def _avail_cols(headers: list, row2: list) -> Dict[str, int]:
+    """Columns of the entity's availability entries (row 2 path
+    '…availability_times[]…'), by header text."""
+    out = {}
+    for i, h in enumerate(headers):
+        if i < len(row2) and 'availability_times' in row2[i] and h in AVAIL_KEYS and h not in out:
+            out[h] = i
+    return out
+
+
+def _avail_entry(r, cols) -> Optional[dict]:
+    """One availability entry on a row ({'kind': 'unavailable_all_day', …}), or None."""
+    e = {k: (str(r[i]).strip() if i < len(r) and r[i] is not None else '') for k, i in cols.items()}
+    return e if e.get('kind') else None
+
+
+def _switched_off(entries) -> bool:
+    """True when the entries switch the dish off for good: 'unavailable all
+    day' with no dates — on every day, or on each of the seven days. A dated
+    closure or a time window ('available 11:00–15:00') leaves the dish live."""
+    days = set()
+    for e in entries:
+        if e.get('kind', '').lower() != 'unavailable_all_day' or e.get('start_date') or e.get('end_date'):
+            continue
+        d = e.get('day_of_week', '').lower()
+        if not d:
+            return True
+        days.update(x.strip() for x in re.split(r'[,;/ ]+', d) if x.strip())
+    return len(days) >= 7
+
+
+def _avail_text(entries) -> str:
+    """'unavailable all day' / 'available 11:00–15:00 (mon)' … for the status tab."""
+    out = []
+    for e in entries:
+        t = e.get('kind', '').replace('_', ' ')
+        if e.get('start_time') or e.get('end_time'):
+            t += f" {e.get('start_time', '')[:5]}–{e.get('end_time', '')[:5]}"
+        if e.get('start_date') or e.get('end_date'):
+            t += f" {e.get('start_date', '')}…{e.get('end_date', '')}"
+        if e.get('day_of_week'):
+            t += f" ({e['day_of_week']})"
+        if e.get('reason'):
+            t += f" [{e['reason']}]"
+        if t not in out:
+            out.append(t)
+    return '; '.join(out)
+
+
 # ── Raw Excel 1 Reader ────────────────────────────────────────────
 
 class RawExcel1Reader:
@@ -233,6 +326,7 @@ class RawExcel1Reader:
         self._read_modifier_group()
         self._read_modifier_item()
         self._read_modifier_rule()
+        self._read_price_rules()
 
     def close(self):
         self.wb.close()
@@ -291,7 +385,7 @@ class RawExcel1Reader:
     # ── dish_group tab ────────────────────────────────────────────
 
     def _read_dish_group(self):
-        rows, headers, _ = self._get_rows_and_headers('dish_group')
+        rows, headers, row2 = self._get_rows_and_headers('dish_group')
 
         col_group = _find_col(headers, 'dish_group')
         col_dish = _find_col(headers, 'dish_item')
@@ -305,6 +399,11 @@ class RawExcel1Reader:
         self.group_dishes = OrderedDict()       # group → [ordered dish names]
         self.group_modifier_groups = defaultdict(list)  # group → [modifier_group names]
         self.dish_to_group = {}                 # dish_name → group_name
+        self.group_avail = defaultdict(list)    # group → its availability entries
+        self.group_links = defaultdict(list)    # group → dish groups it contains / shows ('comprise' / 'expand')
+        av_cols = _avail_cols(headers, row2)
+        link_cols = [i for i, h in enumerate(headers) if h == 'dish_group' and i != col_group
+                     and i < len(rows[0]) and str(rows[0][i] or '').strip() in ('comprise', 'expand')]
 
         current = None
         for r in rows[3:]:
@@ -326,6 +425,14 @@ class RawExcel1Reader:
 
             if mg and current and mg not in self.group_modifier_groups[current]:
                 self.group_modifier_groups[current].append(mg)
+
+            entry = _avail_entry(r, av_cols) if av_cols and current else None
+            if entry:
+                self.group_avail[current].append(entry)
+            for ci in link_cols:
+                other = str(r[ci]).strip() if ci < len(r) and r[ci] else ''
+                if other and current and other not in self.group_links[current]:
+                    self.group_links[current].append(other)
 
     # ── dish_item tab ─────────────────────────────────────────────
 
@@ -350,26 +457,87 @@ class RawExcel1Reader:
         self.dish_prices = {}       # name → {variant: float}
         self.dish_codes = {}        # name → {variant: str}
         self.dish_zh = {}           # name → chinese name
+        # A dish is ONE root id. dish_root_counts = how many DIFFERENT root ids
+        # carry the name (1 for every dish of a healthy menu); a later row that
+        # repeats the root id is the same dish — it holds an availability entry
+        # ("unavailable all day", a time window). Counting rows, as v4.5.1 did,
+        # dropped every such dish from the report.
         self.dish_root_counts = Counter()
+        self.dish_ids = defaultdict(list)       # name → its root ids, in order
+        self.dish_avail = defaultdict(list)     # name → availability entries
+        self.dish_twins = defaultdict(list)     # name → prices of further dishes with the same name
+        self.dish_order = []                    # every dish name, in dish_item order
+        self.dish_versions = defaultdict(set)   # name → mutant ids seen with its root id (normally one)
+        self.dish_later_prices = defaultdict(list)  # name → [(mutant id, prices, codes)] on later rows of the dish
         self.dish_modifier_groups = defaultdict(list)  # name → [modifier_group]
+        av_cols = _avail_cols(headers, row2)
+        col_mut = next((i for i, h in enumerate(headers) if h == 'mutant'
+                        and i < len(rows[0]) and str(rows[0][i] or '').strip() == 'id'), None)
 
         current = None
+        current_id = ''
         for r in rows[3:]:
-            if _is_root_row(r):
+            rid = _root_id(r)
+            if rid:
                 current = str(r[col_name]).strip() if col_name < len(r) and r[col_name] else ''
+                current_id = rid
             mg = str(r[col_mg]).strip() if col_mg is not None and col_mg < len(r) and r[col_mg] else ''
             owner = (str(r[col_name]).strip() if col_name < len(r) and r[col_name] else '') or current
             if mg and owner and mg not in self.dish_modifier_groups[owner]:
                 self.dish_modifier_groups[owner].append(mg)
-            if not _is_root_row(r):
+            # availability entries sit on any row of the dish — mostly on a row
+            # that repeats its root id
+            entry = _avail_entry(r, av_cols) if av_cols and owner else None
+            if entry and (not self.dish_ids.get(owner) or current_id == self.dish_ids[owner][0]):
+                self.dish_avail[owner].append(entry)
+            if not rid:
                 continue
-            name = str(r[col_name]).strip() if col_name < len(r) and r[col_name] else ''
+            name = current
             if not name:
                 continue
 
-            self.dish_root_counts[name] += 1
+            # Prices / codes on this row
+            prices = {}
+            for v, ci in price_cols.items():
+                p = _parse_price(r[ci]) if ci < len(r) else None
+                if p is not None:
+                    prices[v] = p
+            codes = {}
+            for v, ci in code_cols.items():
+                c = _parse_code(r[ci]) if ci < len(r) else None
+                if c is not None:
+                    codes[v] = c
+
+            mut = str(r[col_mut]).strip() if col_mut is not None and col_mut < len(r) and r[col_mut] else ''
+            if mut.startswith('{') and (name not in self.dish_prices or rid == self.dish_ids[name][0]):
+                self.dish_versions[name].add(mut)
             if name in self.dish_prices:
-                continue  # take first occurrence
+                if rid == self.dish_ids[name][0]:
+                    # the same dish again (its root id repeated — normally an
+                    # availability entry). Its FIRST row is the one Part 2 writes, so
+                    # the cells show that row's prices (as before); a price on a later
+                    # row — another version (its own mutant id) or a continuation row —
+                    # is named in the dish's note instead, never put in a cell Part 2
+                    # would then write on the wrong row.
+                    if prices or codes:
+                        self.dish_later_prices[name].append((mut, prices, codes))
+                elif rid not in self.dish_ids[name]:
+                    # ANOTHER dish with the same name: Part 2 can only reach the
+                    # first by name — listed on the dish_status tab
+                    self.dish_ids[name].append(rid)
+                    self.dish_root_counts[name] += 1
+                    self.dish_twins[name].append(prices)
+                else:
+                    # a later row of that other dish (its own version / availability
+                    # row): its prices are that dish's too (_has_price, the note)
+                    twin = self.dish_twins[name][self.dish_ids[name].index(rid) - 1]
+                    for v, p in prices.items():
+                        twin.setdefault(v, p)
+                continue
+
+            self.dish_ids[name].append(rid)
+            self.dish_root_counts[name] += 1
+            self.dish_order.append(name)
 
             # Chinese name
             zh = ''
@@ -378,21 +546,7 @@ class RawExcel1Reader:
                 if zh == 'NULL':
                     zh = ''
             self.dish_zh[name] = zh
-
-            # Prices
-            prices = {}
-            for v, ci in price_cols.items():
-                p = _parse_price(r[ci]) if ci < len(r) else None
-                if p is not None:
-                    prices[v] = p
             self.dish_prices[name] = prices
-
-            # Dish codes (per variant slot)
-            codes = {}
-            for v, ci in code_cols.items():
-                c = _parse_code(r[ci]) if ci < len(r) else None
-                if c is not None:
-                    codes[v] = c
             self.dish_codes[name] = codes
 
     # ── modifier_group tab ────────────────────────────────────────
@@ -458,6 +612,9 @@ class RawExcel1Reader:
         self.mod_zh = {}
         self.mod_root_counts = Counter()
         self.mod_item_order = []  # Tracks root row order from modifier_item tab
+        # names with a value on ANY root row ($0.00 counts) — the first row's prices are
+        # the ones shown and written; a namesake / later row priced keeps the item listed
+        self.mod_priced_any = set()
 
         for r in rows[3:]:
             if not _is_root_row(r):
@@ -467,6 +624,8 @@ class RawExcel1Reader:
                 continue
 
             self.mod_root_counts[name] += 1
+            if any(_parse_price(r[ci]) is not None for ci in price_cols.values() if ci < len(r)):
+                self.mod_priced_any.add(name)
             if name not in self.mod_prices:
                 self.mod_item_order.append(name)
             if name in self.mod_prices:
@@ -520,6 +679,33 @@ class RawExcel1Reader:
             elif group:
                 self.mr_group_rules.append({'group': group, **rule})
 
+    # ── every priced rule row, for the price_rules tab ────────────
+
+    RULE_MAIN = ('out_is_enabled', 'out_unit_price', 'out_start_price', 'start_quantity', 'dish_group',
+                 'dish_item', 'variant', 'modifier_group', 'modifier_item', 'premod_item')
+
+    def _read_price_rules(self):
+        """Every modifier_rule / dish_rule row that carries a price, with all
+        its conditions, by header text (G4). A rule sets a price in ONE case (a
+        dish, a size, "With …"), so it can stand over a modifier_item price."""
+        self.price_rules = []
+        for tab, kind in (('modifier_rule', 'modifier rule'), ('dish_rule', 'dish rule')):
+            if tab not in self.wb.sheetnames:
+                continue
+            rows, headers, _ = self._get_rows_and_headers(tab)
+            if 'out_unit_price' not in headers:
+                continue
+            col = {h: i for i, h in enumerate(headers) if h and h not in ('basic', 'id')}
+            for ri, r in enumerate(rows[3:], 4):
+                def _v(k):
+                    ci = col.get(k)
+                    return str(r[ci]).strip() if ci is not None and ci < len(r) and r[ci] is not None else ''
+                if _parse_price(_v('out_unit_price')) is None and _parse_price(_v('out_start_price')) is None:
+                    continue
+                other = '; '.join(f'{h}={_v(h)}' for h in col if h not in self.RULE_MAIN and _v(h))
+                self.price_rules.append({'kind': kind, 'row': ri, 'other': other,
+                                         **{k: _v(k) for k in self.RULE_MAIN}})
+
 
 # ── Excel 2a Generator ────────────────────────────────────────────
 
@@ -529,71 +715,117 @@ class Excel2aGenerator:
     def __init__(self, reader: RawExcel1Reader):
         self.r = reader
 
+    def _has_price(self, dish: str) -> bool:
+        """Is the dish listed in the system? A value in any size — $0.00 counts
+        (available, at no charge); NO value means not listed. Any row of the
+        name counts: its first row, a later row / version, another dish that
+        carries the name. A dish without one is not in the report."""
+        r = self.r
+        return bool(r.dish_prices.get(dish)
+                    or any(p for _m, p, _c in r.dish_later_prices.get(dish, []))
+                    or any(t for t in r.dish_twins.get(dish, [])))
+
+    def _dish_state(self, dish: str) -> Tuple[bool, List[str], str]:
+        """(live?, reasons, detail) for a listed dish (see _has_price). Live = a
+        price on its first row (the one Part 2 writes) and not switched off
+        ("unavailable all day", no dates; or every dish group that lists it).
+        A dish in no dish group is live (listed under NO_GROUP)."""
+        reasons, detail = [], []
+        avail = self.r.dish_avail.get(dish, [])
+        if _switched_off(avail):
+            reasons.append(ST_UNAVAILABLE)
+            detail.append(f'switched off in the system ({_avail_text(avail)})')
+        if not self.r.dish_prices.get(dish, {}):
+            reasons.append(ST_NO_PRICE)
+            detail.append('no price on the row Part 2 writes (another version or dish of this name has one)')
+        groups = [g for g, ds in self.r.group_dishes.items() if dish in ds]
+        if groups and all(_switched_off(self.r.group_avail.get(g, [])) for g in groups):
+            reasons.append(ST_UNAVAILABLE)
+            detail.append('its dish group is switched off (' + ', '.join(groups) + ')')
+        live = not reasons
+        if live and avail:
+            detail.append(f'live, with limited availability: {_avail_text(avail)}')
+        later = self.r.dish_later_prices.get(dish, [])
+
+        def _ptxt(prices, codes):
+            return ', '.join([f'{v} {_fmt(p)}' for v, p in prices.items()] + [f'{v} code {c}' for v, c in codes.items()])
+        if len(self.r.dish_versions.get(dish, ())) > 1:
+            others = '; '.join(_ptxt(p, c) for m, p, c in later if m and (p or c))
+            detail.append(f'{len(self.r.dish_versions[dish])} versions of this dish exist in the system (per '
+                          f'location / channel) — the report shows the first'
+                          + (f' (the others: {others})' if others else '')
+                          + '; the others can only be changed in wsheet')
+        rest = '; '.join(_ptxt(p, c) for m, p, c in later if not m and (p or c))
+        if rest:
+            detail.append(f'a later row of this dish carries its own prices ({rest}) — not shown in the cells: '
+                          f'Part 2 writes the dish\'s first row only; change it in wsheet')
+        if self.r.dish_root_counts.get(dish, 0) > 1:
+            twins = '; '.join(', '.join(f'{v} {_fmt(p)}' for v, p in t.items()) or 'no price'
+                              for t in self.r.dish_twins.get(dish, []))
+            detail.append(f'{self.r.dish_root_counts[dish]} different dishes carry this name — the report '
+                          f'shows the first; the other ({twins}) can only be changed in wsheet')
+        return live, list(dict.fromkeys(reasons)), '; '.join(detail)
+
     def _get_price_tab_items(self) -> List[Tuple[str, str, str, Dict]]:
         """
-        Returns ordered list of (group, name, zh_name, prices) for the price tab.
-
-        Inclusion rules:
-          1. Item exists in dish_group tab
-          2. Item has exactly 1 root row in dish_item
-          3. Item has at least 1 non-empty price
-        Sort: reverse-alphabetical within each group.
+        Returns ordered list of (group, name, zh_name, prices) for the price tab:
+        every dish of the raw that has a price (_has_price — a dish with no
+        value at all is not listed in the system, so not here either). Per dish
+        group: the live dishes (reverse-alphabetical, as before), then the ones
+        that are not live (switched off). Priced dishes in no dish group come
+        last, under NO_GROUP — live.
         """
         result = []
         for group in self.r.group_order:
-            candidates = []
+            live, off = [], []
             for dish in self.r.group_dishes[group]:
-                if self.r.dish_root_counts.get(dish, 0) != 1:
-                    continue
-                prices = self.r.dish_prices.get(dish, {})
-                if not prices:
-                    continue
-                zh = self.r.dish_zh.get(dish, '')
-                candidates.append((group, dish, zh, prices))
-            candidates.sort(key=lambda x: x[1], reverse=True)
-            result.extend(candidates)
-        return result
+                if dish not in self.r.dish_prices:
+                    continue                    # named by the group, no dish_item row (reported in main)
+                if not self._has_price(dish):
+                    continue                    # no value in any size: not listed (counted in main)
+                row = (group, dish, self.r.dish_zh.get(dish, ''), self.r.dish_prices.get(dish, {}))
+                (live if self._dish_state(dish)[0] else off).append(row)
+            live.sort(key=lambda x: x[1], reverse=True)
+            off.sort(key=lambda x: x[1], reverse=True)
+            result.extend(live + off)
+        grouped = {d for ds in self.r.group_dishes.values() for d in ds}
+        loose = [(NO_GROUP, d, self.r.dish_zh.get(d, ''), self.r.dish_prices.get(d, {}))
+                 for d in self.r.dish_order if d not in grouped and self._has_price(d)]
+        loose.sort(key=lambda x: x[1], reverse=True)
+        return result + loose
 
-    def _get_dish_code_tab_items(self) -> List[Tuple[str, str, str, Dict]]:
-        """
-        Returns ordered list of (group, name, zh_name, codes) for the dish_code tab.
-
-        Mirrors the price tab row-for-row so the two tabs align. Inclusion
-        rules are identical to _get_price_tab_items (in dish_group tab,
-        exactly 1 root row, at least 1 non-empty price); the cells carry the
-        per-variant dish codes (possibly blank). This generates for every
-        restaurant regardless of whether any codes are present.
-        """
-        result = []
-        for group in self.r.group_order:
-            candidates = []
-            for dish in self.r.group_dishes[group]:
-                if self.r.dish_root_counts.get(dish, 0) != 1:
-                    continue
-                prices = self.r.dish_prices.get(dish, {})
-                if not prices:
-                    continue
-                zh = self.r.dish_zh.get(dish, '')
-                codes = self.r.dish_codes.get(dish, {})
-                candidates.append((group, dish, zh, codes))
-            candidates.sort(key=lambda x: x[1], reverse=True)
-            result.extend(candidates)
-        return result
+    def _get_dish_status_rows(self, dishes) -> List[Tuple[str, str, str, str, str]]:
+        """[(group, dish, live 'yes'/'no', status, detail)] — one row per price
+        tab row that is not plainly live, in price tab order."""
+        out = []
+        for group, dish, _zh, _prices in dishes:
+            live, reasons, detail = self._dish_state(dish)
+            if live and not detail:
+                continue
+            status = ' + '.join(reasons) if reasons else (
+                ST_TWIN if self.r.dish_root_counts.get(dish, 0) > 1 and not self.r.dish_avail.get(dish)
+                else ST_VERSIONS if len(self.r.dish_versions.get(dish, ())) > 1 and not self.r.dish_avail.get(dish)
+                else ST_LATER if self.r.dish_later_prices.get(dish) and not self.r.dish_avail.get(dish)
+                else ST_LIMITED)
+            out.append((group, dish, 'yes' if live else 'no', status, detail))
+        return out
 
     def _get_filtered_mod_items(self, mg_name: str) -> List[Tuple[str, str, Dict]]:
-        """Get modifier items for a group: must have prices, sorted by modifier_item tab order."""
+        """Modifier items of a group that have a price — $0.00 counts (available,
+        no charge); an item with no value in any size is not listed in the
+        system, so not here either (as in v4.5.1). Sorted by modifier_item tab
+        order."""
         items = self.r.mg_items.get(mg_name, [])
         # Build order index from modifier_item tab root row order
         order_idx = {name: i for i, name in enumerate(self.r.mod_item_order)}
-        filtered = []
+        priced = []
         for mi in items:
             prices = self.r.mod_prices.get(mi, {})
-            if not prices:
-                continue
-            zh = self.r.mod_zh.get(mi, '')
-            filtered.append((mi, zh, prices))
-        filtered.sort(key=lambda x: order_idx.get(x[0], 999999))
-        return filtered
+            if mi not in self.r.mod_priced_any:
+                continue                # no value on any of its rows (or no modifier_item row): not listed
+            priced.append((mi, self.r.mod_zh.get(mi, ''), prices))
+        priced.sort(key=lambda x: order_idx.get(x[0], 999999))
+        return priced
 
     def _get_modifier_tab_rows(self) -> list:
         """
@@ -632,12 +864,16 @@ class Excel2aGenerator:
                                  'prices': prices, 'is_sep': False})
 
         # Part 2: Standalone modifier groups
-        # Order follows modifier_group tab root row order (self.r.mg_items is OrderedDict)
-        # Filtered to: not side-choice, must be referenced in dish_group tab
+        # Order follows modifier_group tab root row order (self.r.mg_items is OrderedDict):
+        # first the groups a dish group refers to (as before), then every other
+        # group — attached only to single dishes ("Select Special Roll" on one
+        # roll combo), or to nothing — so no modifier group is left out.
         standalone = [
             mg for mg in self.r.mg_items
             if not mg.startswith(SIDE_CHOICE_PREFIX) and mg in all_dg_referenced_mgs
         ]
+        standalone += [mg for mg in self.r.mg_items
+                       if mg not in standalone and mg not in all_dg_referenced_mgs]
         first_standalone = True
         for mg_name in standalone:
             items = self._get_filtered_mod_items(mg_name)
@@ -651,21 +887,20 @@ class Excel2aGenerator:
                 rows.append({'dg': mg_name, 'mg': mg_name, 'name': name, 'zh': zh,
                              'prices': prices, 'is_sep': False})
 
-        # Part 3: Orphan modifiers (not in any modifier_group, have prices)
+        # Part 3: Orphan modifiers (not in any modifier_group) with a price
+        # ($0.00 counts; no value = not listed), as before.
         # No separator — flows directly after standalone groups
         all_grouped_items = set()
         for items in self.r.mg_items.values():
             all_grouped_items.update(items)
         orphans = []
         for mi_name, prices in self.r.mod_prices.items():
-            if mi_name not in all_grouped_items and prices:
-                zh = self.r.mod_zh.get(mi_name, '')
-                orphans.append((mi_name, zh, prices))
-        if orphans:
-            orphans.sort(key=lambda x: x[0], reverse=True)
-            for name, zh, prices in orphans:
-                rows.append({'dg': '', 'mg': '', 'name': name, 'zh': zh,
-                             'prices': prices, 'is_sep': False})
+            if mi_name not in all_grouped_items and mi_name in self.r.mod_priced_any:
+                orphans.append((mi_name, self.r.mod_zh.get(mi_name, ''), prices))
+        orphans.sort(key=lambda x: x[0], reverse=True)
+        for name, zh, prices in orphans:
+            rows.append({'dg': '', 'mg': '', 'name': name, 'zh': zh,
+                         'prices': prices, 'is_sep': False})
 
         return rows
 
@@ -951,6 +1186,67 @@ class Excel2aGenerator:
         for col, w in zip('ABCD', (22, 38, 12, 60)):
             ws_sr.column_dimensions[col].width = w
 
+        # ── dish_status tab — the price-tab rows that are not plainly live ──
+        # 'Live' = no: switched off (rare: no price on the row Part 2 writes).
+        # action2 matches the paper against the live dishes first, action3
+        # shows the others grey (Questionnaire P-OFF), price_inference never
+        # guesses for them. 'Live' = yes: limited hours, or a shared name.
+        ws_st = wb.create_sheet('dish_status')
+        status_rows = self._get_dish_status_rows(dishes)
+        for ci, h in enumerate(['Dish Group', 'Dish Name', 'Live', 'Status', 'Detail'], 1):
+            cell = ws_st.cell(row=1, column=ci, value=h)
+            cell.fill = HEADER_FILL
+            cell.font = HEADER_FONT
+        for ri, vals in enumerate(status_rows, 2):
+            for ci, val in enumerate(vals, 1):
+                ws_st.cell(row=ri, column=ci, value=val)
+        empty_groups = [g for g in self.r.group_order if not self.r.group_dishes[g]]
+        for ri, g in enumerate(empty_groups, len(status_rows) + 2):
+            links = self.r.group_links.get(g, [])
+            for ci, val in enumerate([g, '', 'no', 'dish group without dishes',
+                                      ('it lists no dish of its own; it shows the dish group(s) ' + ', '.join(links))
+                                      if links else 'no dish is listed in it'], 1):
+                ws_st.cell(row=ri, column=ci, value=val)
+        for col, w in zip('ABCDE', (22, 38, 8, 30, 90)):
+            ws_st.column_dimensions[col].width = w
+
+        # ── unlisted tab — dishes with no value in any size (not listed) ──
+        # Not in the report. action2 only uses the names for a hint: a printed
+        # name that fits one is not a new dish (its P1 row says so).
+        ws_ul = wb.create_sheet('unlisted')
+        for ci, h in enumerate(['Dish Name', 'Dish Group'], 1):
+            cell = ws_ul.cell(row=1, column=ci, value=h)
+            cell.fill = HEADER_FILL
+            cell.font = HEADER_FONT
+        ri_ = 2
+        for d in self.r.dish_order:
+            if not self._has_price(d):
+                gs = [g for g, ds in self.r.group_dishes.items() if d in ds]
+                ws_ul.cell(row=ri_, column=1, value=d)
+                ws_ul.cell(row=ri_, column=2, value=', '.join(gs) or NO_GROUP)
+                ri_ += 1
+        ws_ul.column_dimensions['A'].width = 38
+        ws_ul.column_dimensions['B'].width = 40
+
+        # ── price_rules tab — every priced modifier_rule / dish_rule row ──
+        ws_pr = wb.create_sheet('price_rules')
+        pr_headers = ['Kind', 'Raw Row', 'Enabled', 'Price', 'Start Price', 'From Qty', 'Dish Group', 'Dish',
+                      'Size', 'Modifier Group', 'Modifier Item', 'Pre-modifier', 'Other Conditions']
+        for ci, h in enumerate(pr_headers, 1):
+            cell = ws_pr.cell(row=1, column=ci, value=h)
+            cell.fill = HEADER_FILL
+            cell.font = HEADER_FONT
+        for ri, x in enumerate(self.r.price_rules, 2):
+            vals = [x['kind'], x['row'], x['out_is_enabled'],
+                    _fmt(_parse_price(x['out_unit_price'])), _fmt(_parse_price(x['out_start_price'])),
+                    x['start_quantity'], x['dish_group'], x['dish_item'], x['variant'], x['modifier_group'],
+                    x['modifier_item'], x['premod_item'], x['other']]
+            for ci, val in enumerate(vals, 1):
+                if val not in ('', None):
+                    ws_pr.cell(row=ri, column=ci, value=val)
+        for col, w in zip('ABCDEFGHIJKLM', (14, 9, 9, 10, 11, 9, 22, 34, 12, 26, 30, 13, 50)):
+            ws_pr.column_dimensions[col].width = w
+
         wb.save(output_path)
         wb.close()
 
@@ -962,6 +1258,9 @@ class Excel2aGenerator:
             'modifier_sections': len([r for r in mod_rows if r['is_sep']]),
             'absolute_cells': abs_cells,
             'side_rule_dishes': len(side_dishes),
+            'status_rows': status_rows,
+            'empty_groups': empty_groups,
+            'price_rules': len(self.r.price_rules),
         }
 
 
@@ -1000,12 +1299,22 @@ def main():
     reader.close()
 
     # Print summary
+    off_rows = [x for x in stats['status_rows'] if x[2] == 'no']
     print(f"\n  Output: {output_path}")
-    print(f"\n  Price tab:")
-    print(f"    Dish items:  {stats['price_items']}")
+    print(f"\n  Price tab (every dish in the system that has a price):")
+    print(f"    Dish items:  {stats['price_items']}  ({stats['price_items'] - len(off_rows)} live, "
+          f"{len(off_rows)} not live)")
+    unlisted = [d for d in reader.dish_order if not generator._has_price(d)]
+    if unlisted:
+        print(f"    Not listed — no value in any size ({len(unlisted)}; $0.00 would count): "
+              f"{', '.join(unlisted[:8])}" + (f"... +{len(unlisted) - 8} more" if len(unlisted) > 8 else ""))
     print(f"    Dish groups: {stats['price_groups']}")
-    print(f"\n  Modifier tab:")
+    print(f"\n  Modifier tab (every modifier item that has a price — $0.00 counts):")
     print(f"    Data rows:   {stats['modifier_data_rows']}")
+    m_unlisted = [m for m in reader.mod_prices if m not in reader.mod_priced_any]
+    if m_unlisted:
+        print(f"    Not listed — no value in any size ({len(m_unlisted)}): {', '.join(m_unlisted[:8])}"
+              + (f"... +{len(m_unlisted) - 8} more" if len(m_unlisted) > 8 else ""))
     print(f"    Sections:    {stats['modifier_sections']}")
     abs_cells = stats['absolute_cells']
     print(f"\n  absolute_pricing tab ($0.00 dish, price lives on modifiers — never "
@@ -1014,26 +1323,26 @@ def main():
         print(f"    {name} [{v}] — {evidence}")
     print(f"  side_rules tab (dishes with priced side-combo rules): {stats['side_rule_dishes']}")
 
-    # Warnings
-    excluded_dupes = [name for name, count in reader.dish_root_counts.items()
-                      if count > 1 and name in reader.dish_to_group]
-    excluded_no_price = [name for name in reader.dish_to_group
-                         if reader.dish_root_counts.get(name, 0) == 1
-                         and not reader.dish_prices.get(name, {})]
-    excluded_no_group = [name for name in reader.dish_prices
-                         if name not in reader.dish_to_group
-                         and reader.dish_prices[name]]
+    print(f"  price_rules tab (priced modifier_rule / dish_rule rows): {stats['price_rules']}")
 
-    if excluded_dupes or excluded_no_price or excluded_no_group:
-        print(f"\n  Excluded items:")
-        if excluded_dupes:
-            print(f"    Duplicate root rows ({len(excluded_dupes)}): {', '.join(excluded_dupes)}")
-        if excluded_no_price:
-            print(f"    No prices ({len(excluded_no_price)}): {', '.join(excluded_no_price[:10])}"
-                  + (f"... +{len(excluded_no_price)-10} more" if len(excluded_no_price) > 10 else ""))
-        if excluded_no_group:
-            print(f"    Not in dish_group ({len(excluded_no_group)}): {', '.join(excluded_no_group[:10])}"
-                  + (f"... +{len(excluded_no_group)-10} more" if len(excluded_no_group) > 10 else ""))
+    # Dishes that are listed but not live, and what the raw names without a row
+    if off_rows:
+        by_status = Counter(x[3] for x in off_rows)
+        print(f"\n  Listed, NOT live ({len(off_rows)}) — grey in the report, see the dish_status tab:")
+        for st, n in by_status.most_common():
+            names = [x[1] for x in off_rows if x[3] == st]
+            print(f"    {st} ({n}): {', '.join(names[:8])}" + (f"... +{n - 8} more" if n > 8 else ""))
+    limited = [x for x in stats['status_rows'] if x[2] == 'yes']
+    if limited:
+        print(f"  Live with a note ({len(limited)}): "
+              + ', '.join(f"{x[1]} ({x[3]})" for x in limited[:8])
+              + (f"... +{len(limited) - 8} more" if len(limited) > 8 else ""))
+    if stats['empty_groups']:
+        print(f"  Dish groups without dishes ({len(stats['empty_groups'])}): {', '.join(stats['empty_groups'])}")
+    dangling = sorted({d for ds in reader.group_dishes.values() for d in ds if d not in reader.dish_prices})
+    if dangling:
+        print(f"  !! Named by a dish group but not in dish_item ({len(dangling)}) — cannot be listed: "
+              f"{', '.join(dangling[:10])}" + (f"... +{len(dangling) - 10} more" if len(dangling) > 10 else ""))
 
     print(f"\nDone.")
 

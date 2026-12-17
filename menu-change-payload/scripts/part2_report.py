@@ -136,6 +136,76 @@ def _entry_lines(a5, mr=None):
     return added, ignored, conflicts, codes, drift_new, len(dup.get("resolved_from_edited_copy", []))
 
 
+def _cleared_line(c):
+    """One emptied Dish Item cell, in words — the same wording as action5's
+    cleared_line (this script imports nothing from the pipeline). A dish listed
+    under two dish groups has two rows for one live price: the line says what
+    became of that price, never only what the cell held."""
+    head = f"{c.get('tab') or 'Dish Item'} row {c.get('row')} {c.get('name', '')} [{c.get('variant', '')}]: "
+    rows = ', '.join(f"row {o.get('row')} ({o.get('group', '')})" for o in c.get('other_rows') or [])
+    if c.get('changed_by_other_row'):
+        now = c.get('live_now')
+        return (head + f"emptied (it held {c.get('was', '')}) — the dish is also on {rows}, and what was typed "
+                f"there was applied: " + (f"live is now {now}" if now else
+                                           ("the code was removed" if c.get('tab') == 'Dish Code'
+                                            else "the live price was removed")))
+    line = head + f"held {c.get('was', '')}" + (" (Part 1's new price — NOT applied)" if c.get('part1_change') else '')
+    if c.get('live'):
+        line += f"; live stays {c['live']}"
+    if rows:
+        line += f" — the same dish on {rows} is held with it (one dish, one price)"
+    return line
+
+
+def _not_applied_lines(a5, mr, req):
+    """What the specialist did in the report that changed nothing, and why
+    (2026-11-18) — emptied cells, rows Part 1 did not make, a rule's enabled
+    flag — plus the price rules that still stand over a changed modifier."""
+    cleared = []
+    for c in (a5.get("cleared_cells") or {}).get("cells", []):
+        if c.get("tab") in ("Dish Item", "Dish Code"):
+            cleared.append("    - " + _cleared_line(c))
+        elif c.get('changed_by_other_row'):
+            cleared.append(f"    - Modifier Summary {c.get('name','')} [{c.get('variant','')}]: emptied (it held "
+                           f"{c.get('was','')}) — this modifier is on another row too, and what was typed there "
+                           f"was applied: " + (f"live is now {c['live_now']}" if c.get('live_now')
+                                               else "the live price was removed"))
+        else:
+            cleared.append(f"    - Modifier Summary {c.get('name','')} [{c.get('variant','')}] held {c.get('was','')}")
+    for t in mr.get("cleared_cells", []):
+        cleared.append(f"    - {t.get('tab','Modifier Rule')} {_rule_label(t)} held {t.get('was','')}"
+                       + (f" — the price typed for this rule on the other tab was applied: now {t.get('live_now','')}"
+                          if t.get('changed_elsewhere') else ''))
+    unread = []
+    for u in (req.get("unread_rows") or {}).get("rows", []):
+        vals = ', '.join(f"{k} {v}" for k, v in (u.get('values') or {}).items())
+        unread.append(f"    - {u.get('tab','')} row {u.get('row')}: \"{u.get('name','')}\""
+                      + (f" (the row was \"{u['was']}\")" if u.get('was') else '')
+                      + (f" — typed: {vals}" if vals else ''))
+    flags = [f"    - {_rule_label(t)}: {t.get('tab','')} on the Modifier Rule tab, {t.get('live','')} live"
+             for t in mr.get("enabled_changes", [])]
+    rules = []
+    for f in (a5.get("rule_followups") or {}).get("items", []):
+        parts = []
+        for x in f.get("rules", []):
+            who = ' / '.join(v for v in (x.get('dish') or x.get('dish_group'), x.get('variant'), x.get('premod')) if v)
+            parts.append(f"row {x.get('row')} {x.get('price','')} ({who or 'every dish'})"
+                         + (f" [a rule for the whole group {x['modifier_group']}]" if x.get('modifier_group') else '')
+                         + (" = the old price" if x.get('same_as_old') else ''))
+        rules.append(f"    - {f.get('item','')} [{f.get('variant','')}] {f.get('old') or 'no price'} → "
+                     f"{f.get('new') or 'removed'} — modifier_rule {'; '.join(parts)}"
+                     + (f" (+{f['more']} more)" if f.get('more') else ''))
+    other = [f"    - {n.get('tab','')} row {n.get('row')} [{n.get('dish') or n.get('question_id') or '—'}] "
+             f"({n.get('category','')}): {n.get('note','')}"
+             for n in (req.get("other_notes") or {}).get("notes", [])]
+    # cells typed on the Price Rules tab (reference — never applied): listed with the rows Part 1 did not make
+    unread += [f"    - {t.get('tab','Price Rules')} row {t.get('row')} (rule #{t.get('rule','')}: {t.get('what','')}) "
+               f"[{t.get('column','')}] {t.get('was') or '(empty)'} → {t.get('now','')} — typed on the reference "
+               f"tab, NOT applied"
+               for t in (req.get("rules_tab_typed") or {}).get("cells", [])]
+    return cleared, unread, flags, rules, other
+
+
 def _held_lines(a5, mr):
     """Edits deliberately NOT applied by a guard (v4.4) — never silent."""
     lines = []
@@ -204,6 +274,8 @@ def main():
                    + mr.get("drift", {}).get("total", 0) + len(drift_new))
     drift_lines = _drift_lines(a5, mr)
     held_lines = _held_lines(a5, mr)
+    cleared_lines, unread_lines, flag_lines, rule_lines, other_notes = _not_applied_lines(a5, mr, req)
+    chk = summary.get("check") or {}
 
     rest = f"{args.restaurant_name} ({r_number})" if args.restaurant_name else r_number
     draft_line = (f"Staged draft {args.draft_id}" if args.draft_id
@@ -221,8 +293,18 @@ def main():
         print("  !! Part 2 ran twice in this directory — if the TSVs were already patched, these counts "
               "are relative to that patched base. Re-fetch into a fresh directory and re-run.")
     for t in a5.get("twin_rows_skipped", []):
-        print(f"  NOTE: {t.get('tab','')} row {t.get('row')} '{t.get('name','')}' — a second live row with "
-              f"that name, not written")
+        what = {'version': f"a second VERSION of the dish with its own prices ({', '.join(t.get('sizes', []))}) — "
+                           f"not written, the changes went to the first version",
+                'later row': f"a later row of the dish with its own prices ({', '.join(t.get('sizes', []))}) — "
+                             f"Part 2 writes the first row only, change those in wsheet"}.get(
+            t.get('kind'), 'a second live row with that name, not written')
+        print(f"  NOTE: {t.get('tab','')} row {t.get('row')} '{t.get('name','')}' — {what}")
+    miss = (a5.get("rows_missing") or {})
+    if miss.get("total"):
+        print(f"  !! Priced dishes with NO row in the report — nothing applied for them (a deleted row, or new since "
+              f"Part 1 — ask the specialist): {miss['total']}: "
+              + ', '.join(t.get('name', '') for t in miss.get('rows', [])[:20])
+              + (' …' if miss['total'] > 20 else ''))
     print(f"  dish_item prices:        {dish_items} items, {dish_cells} cells")
     print(f"  dish_item codes:         {codes_str}")
     print(f"  modifier_item prices:    {mod_items} items, {mod_cells} cells")
@@ -272,6 +354,38 @@ def main():
         print(f"  Held by a guard (NOT applied): {len(held_lines)}")
         for ln in held_lines:
             print(ln)
+    if unread_lines:
+        print(f"  ROWS PART 1 DID NOT MAKE (a renamed or added dish / modifier) and cells typed on the Price "
+              f"Rules tab — NOT applied (ask the specialist): {len(unread_lines)}")
+        for ln in unread_lines:
+            print(ln)
+    if cleared_lines:
+        print(f"  Emptied cells — an emptied cell is not an instruction (x removes a price): {len(cleared_lines)}")
+        for ln in cleared_lines:
+            print(ln)
+    if rule_lines:
+        print(f"  Price rules that still price a modifier changed here — NOT changed, ask whether they "
+              f"should follow: {len(rule_lines)}")
+        for ln in rule_lines:
+            print(ln)
+    if flag_lines:
+        print(f"  Modifier Rule out_is_enabled differs from the live menu — never switched by Part 2: "
+              f"{len(flag_lines)}")
+        for ln in flag_lines:
+            print(ln)
+    if chk:
+        print(f"  CHECK (part2_check.py) — every change the report asks for, against the patched TSVs: "
+              f"{chk.get('applied', 0)} applied, {chk.get('not_applied_reported', 0)} not applied (each "
+              f"listed above with its reason), {chk.get('silent', 0)} NOT ACCOUNTED FOR"
+              + (" — DO NOT STAGE" if chk.get('silent') or chk.get('unasked') else ''))
+        for ln in (chk.get('silent_lines') or [])[:40]:
+            print(f"    !! {ln}")
+        if chk.get('unasked'):
+            print(f"    !! {chk['unasked']} price cell(s) changed that the report did not ask for")
+            for ln in (chk.get('unasked_lines') or [])[:20]:
+                print(f"    !! {ln}")
+    else:
+        print("  CHECK: part2_check.py has not run — run it after to-tsv, before staging the draft.")
     if req:
         print(f"  Handed to Wonka — make permanently unavailable: {len(unavailable)}")
         for ln in unavailable:
@@ -281,6 +395,11 @@ def main():
         else:
             print(f"  Handed to Wonka — notes (Questionnaire Notes → Wonka): {len(notes)}")
             for ln in notes:
+                print(ln)
+        if other_notes:
+            print(f"  Handed to Wonka — other notes (Modifier Summary Notes, Price Rules, columns the "
+                  f"specialist added): {len(other_notes)}")
+            for ln in other_notes:
                 print(ln)
     print("  All other tabs preserved untouched.")
     print("  Reply 'push to prod' to commit via the gated `wsheet draft commit`.")
@@ -309,9 +428,22 @@ def main():
         print(f"Dish codes to settle: {len(codes)}")
     if req:
         print(f"Handed to Wonka: {len(unavailable)} to make permanently unavailable, "
-              f"{len(notes)} note(s)")
+              f"{len(notes) + len(other_notes)} note(s)")
     if held_lines:
         print(f"Held by a guard (NOT applied): {len(held_lines)}")
+    if unread_lines or cleared_lines:
+        # an emptied cell whose size / rule was set from the item's other row or tab is not "not applied"
+        n_other = (sum(1 for c in (a5.get("cleared_cells") or {}).get("cells", []) if c.get("changed_by_other_row"))
+                   + sum(1 for t in mr.get("cleared_cells", []) if t.get("changed_elsewhere")))
+        print(f"Not applied — rows Part 1 did not make: {len(unread_lines)}, emptied cells: "
+              f"{len(cleared_lines) - n_other}"
+              + (f" (+{n_other} emptied where a price typed on the item's other row / tab was applied)"
+                 if n_other else ''))
+    if rule_lines:
+        print(f"Price rules still pricing a changed modifier (to settle): {len(rule_lines)}")
+    if chk:
+        print(f"Check: {chk.get('applied', 0)} changes applied, {chk.get('not_applied_reported', 0)} not applied "
+              f"(reasons listed), {chk.get('silent', 0)} not accounted for")
     print(f"All other tabs preserved untouched. Draft staged for review; NOT committed.")
     print("---------------------------------------------------------------")
 

@@ -43,7 +43,7 @@ import argparse
 import re
 import sys
 from typing import Optional
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 
 try:
     from openpyxl import Workbook, load_workbook
@@ -66,7 +66,7 @@ PRICE_VARIANTS = [
 
 NAME_COLUMNS = {'Dish Group', 'Dish Name:Primary', 'Dish Name:Secondary'}
 MOD_NAME_COLUMNS = NAME_COLUMNS | {'Modifier Group', 'Modifier Item', 'Modifier Name:Primary',
-                                   'Modifier Name:Secondary', 'Notes'}
+                                   'Modifier Name:Secondary', 'Notes', 'Price rules'}
 
 BLUE_FILL = PatternFill('solid', fgColor='ADD8E6')
 PINK_FILL = PatternFill('solid', fgColor='FFB6C1')
@@ -90,6 +90,15 @@ NEW_FONT = Font(color='000000', bold=True)
 INVALID_FILL = PatternFill('solid', fgColor='FFFFFF')
 INVALID_FONT = Font(color='C00000', bold=True, italic=True)
 APRICOT_CODE_FILL = PatternFill('solid', fgColor='FBCEB1')   # an edited code (as an edited price)
+# Dish Item: a dish that is in the system but NOT live (switched off — Menu
+# Preview 'dish_status'; rare: no price on the row Part 2 writes while another
+# version of it has one): grey italic name on grey. A dish with no value in any
+# size is not listed at all (the system does not list it).
+OFF_FILL = PatternFill('solid', fgColor='E7E6E6')
+OFF_FONT = Font(color='7F7F7F', italic=True)
+NO_MOD_GROUP = '(not in a modifier group)'      # Modifier Summary label for an orphan modifier
+RULES_TAB = 'Price Rules'
+RULES_COL = 'Price rules'                        # Modifier Summary column pointing at the Price Rules tab
 # Questionnaire: column I is the specialist's instruction column for Wonka.
 NOTES_HEADER = 'Notes → Wonka (write an instruction)'
 NOTES_FILL = PatternFill('solid', fgColor='FFF2CC')
@@ -375,6 +384,21 @@ def main():
     price_conflict_rows = [d for d in _sheet_dicts(wb_2b, 'Price Conflicts') if d.get('Dish Name')]
     held_dishes |= {d['Dish Name'] for d in price_conflict_rows}
 
+    # Dishes that are in the system but not live (Menu Preview 'dish_status',
+    # action1): listed like any dish, shown grey, kept out of the match rate.
+    # A printed name that fits one of them (2b 'Not Live Matches' — a hint, nothing
+    # is written on the grey row) is asked about in Questionnaire P-OFF.
+    status_rows = _sheet_dicts(wb_2a, 'dish_status')
+    dish_state = {}
+    for d in status_rows:
+        if d.get('Dish Name'):
+            dish_state.setdefault(d['Dish Name'], d)
+    off_dishes = {n for n, d in dish_state.items() if d.get('Live', '').lower() == 'no'}
+    empty_groups = [d.get('Dish Group', '') + (f" ({d['Detail']})" if 'shows the dish group' in d.get('Detail', '') else '')
+                    for d in status_rows if not d.get('Dish Name') and d.get('Dish Group')]
+    off_matches = [d for d in _sheet_dicts(wb_2b, 'Not Live Matches') if d.get('Dish Name')]
+    row_status = {}         # Dish Item sheet row → status text (hidden _ref_key:status)
+
     # ── Dish Item tab: row-by-row comparison ──────────────────────
     # (output tab named 'Dish Item' — beginner-friendly. The INPUT 2a/2b tab it
     #  is built from is still the raw lowercase 'price' tab, read above.)
@@ -394,6 +418,7 @@ def main():
     # These groups are excluded from match rate — rarely on paper menus
     EXCLUDED_FROM_MATCH_RATE = {'Drink', 'Sauces', 'Side Order'}
     excluded_items = 0
+    off_items = 0           # rows of dishes that are not live — not in the match rate
 
     sys_prices = {}     # (sheet row, sheet col) → the SYSTEM price at Part 1 (hidden _ref_sys_ mirror)
     for ri in range(1, len(rows_2a)):
@@ -450,6 +475,19 @@ def main():
         # team sees which dishes still need action. A green (confirmed-match) row
         # counts as handled, so it is NOT flagged. name_col+1 = 1-based col B
         # (Dish Name:Primary); +2 = col C (Dish Name:Secondary).
+        state = dish_state.get(dish)
+        if state is not None:
+            row_status[ri + 1] = state.get('Status', '')
+            note = (f"{state.get('Status', '')}: {state.get('Detail', '')}".strip(': ')
+                    + (' — see Questionnaire P-OFF.' if dish in off_dishes else ''))
+            ws.cell(row=ri+1, column=name_col+1).comment = Comment(note[:1000], 'menu-change')
+        if dish in off_dishes:
+            # in the system, not live: grey — never the yellow "needs action"
+            for ci in (name_col + 1, name_col + 2):
+                ws.cell(row=ri+1, column=ci).fill = OFF_FILL
+                ws.cell(row=ri+1, column=ci).font = OFF_FONT
+            off_items += 1
+            continue
         if not row_has_activity:
             ws.cell(row=ri+1, column=name_col+1).fill = YELLOW_FILL
             ws.cell(row=ri+1, column=name_col+2).fill = YELLOW_FILL
@@ -514,7 +552,7 @@ def main():
         r2b = list(rows_2b[ri]) if ri < len(rows_2b) else []
         group = str(r2a[group_col]).strip() if len(r2a) > group_col and r2a[group_col] else ''
         dish = str(r2a[name_col]).strip() if len(r2a) > name_col and r2a[name_col] else ''
-        if not dish or not group:
+        if not dish or not group or dish in off_dishes:
             continue
         group_total[group] += 1
         has_2b_any = dish in held_dishes
@@ -559,6 +597,8 @@ def main():
         (PINK_FILL, 'Price decrease — verify during callback'),
         (GREEN_FILL, 'Confirmed match, no change — no action needed'),
         (None, 'No color = needs attention (unmatched or unverified)'),
+        (OFF_FILL, 'Grey dish name = in the system but NOT live: switched off, or (rarely) no price on its own '
+                   'row (hover the name; Questionnaire P-OFF). Its prices can be edited like any other'),
         (X_FILL, 'x — type x (or X) over a Dish Item / Modifier Summary price = remove that price '
                  '(Part 2 clears the cell)'),
         (NEW_FILL, 'NEW price typed into an EMPTY Dish Item / Modifier Summary cell = adds that size. '
@@ -629,6 +669,11 @@ def main():
         ('Inferred column routings (P-COLUMN — verify)', inferred_col_count),
         ('Printed prices for a size the dish does not have (P-SIZE — not compared)', len(unplaced_rows)),
     ]
+    if off_items:
+        stats.append(('In the system but not live — grey rows (P-OFF)', off_items))
+    if off_matches:
+        stats.append(('  of which a printed name fits (P-OFF — ask)',
+                      len({d['Dish Name'] for d in off_matches})))
     if absolute_held:
         stats.append(('Held — $0 dish, price on modifiers (P-ABS — not written)', len(absolute_held)))
     if price_conflict_rows:
@@ -765,8 +810,9 @@ def main():
         r2a = list(rows_2a[ri])
         r2b = list(rows_2b[ri]) if ri < len(rows_2b) else []
         dish = str(r2a[name_col]).strip() if len(r2a) > name_col and r2a[name_col] else ''
-        if dish and any((ci < len(r2a) and _parse(r2a[ci]) is not None)
-                        or (ci < len(r2b) and _parse(r2b[ci]) is not None) for ci in tray_cols):
+        if dish and dish not in off_dishes and any((ci < len(r2a) and _parse(r2a[ci]) is not None)
+                                                   or (ci < len(r2b) and _parse(r2b[ci]) is not None)
+                                                   for ci in tray_cols):
             tray_dishes.add(dish)
     if tray_dishes:
         ws_q.cell(row=qr, column=1, value='P1-TRAY')
@@ -800,6 +846,102 @@ def main():
                                'write what to do in Notes → Wonka.')
                 ws_q.cell(row=qr, column=DETAILS_COL, value=' | '.join(details))
                 qr += 1
+
+    # --- Section: P-OFF (in the system, but not live) ---
+    # Every dish of the system that has a price is on Dish Item. The ones that
+    # are not live — switched off ("unavailable all day"; rare: no price on the
+    # row Part 2 writes) — are grey there. A printed name that fits one of them is asked
+    # about here; the printed item itself keeps its P1 row (or the live dish it
+    # was compared with) — nothing is guessed onto a grey row.
+    if off_dishes or empty_groups:
+        sys_of = {}             # dish → (dish group, {size: system price})
+        for ri in range(1, len(rows_2a)):
+            r2a = list(rows_2a[ri])
+            d_ = str(r2a[name_col]).strip() if len(r2a) > name_col and r2a[name_col] else ''
+            if d_ and d_ not in sys_of:
+                sys_of[d_] = (str(r2a[group_col]).strip() if len(r2a) > group_col and r2a[group_col] else '',
+                              {v: _parse(r2a[ci]) for v, ci in var_cols.items()
+                               if ci < len(r2a) and _parse(r2a[ci]) is not None})
+
+        def _how(status):
+            """What to do, for EVERY reason the dish is not live (a dish can have several)."""
+            todo = []
+            if 'unavailable' in status:
+                todo.append('to sell it again, write "make available" in Notes → Wonka on this row')
+            if 'no price' in status:
+                todo.append('type its price(s) into the empty cells of its grey row on the Dish Item tab '
+                            '(Part 2 adds them)')
+            elif 'unavailable' in status:
+                todo.append('a new price goes into its grey row on the Dish Item tab, like on any row')
+            return '; '.join(todo) or 'say in Notes → Wonka on this row what to do with it'
+
+        qr += 1
+        ws_q.cell(row=qr, column=1, value=('P-OFF — IN THE SYSTEM BUT NOT LIVE (SWITCHED OFF, OR NO PRICE ON ITS '
+                                           'OWN ROW) · GREY ROWS ON DISH ITEM')).font = Font(
+            bold=True, size=11, color='C00000')
+        qr += 1
+        # A printed name fits a dish that is not live: a HINT (nothing was written on
+        # its grey row — a generic not-live name must never swallow a printed item).
+        # One row per such dish, naming EVERY printed item it may be and where that
+        # item went (its P1 row, or the live dish it was compared with).
+        n_off, asked = 0, set()
+        by_dish = OrderedDict()
+        for m in off_matches:
+            by_dish.setdefault(m['Dish Name'], []).append(m)
+        for dish, ms in by_dish.items():
+            asked.add(dish)
+            n_off += 1
+            grp, sysp = sys_of.get(dish, ('', {}))
+            status = ms[0].get('Status', '') or dish_state.get(dish, {}).get('Status', '')
+            ws_q.cell(row=qr, column=1, value=f'P-OFF-{n_off}')
+            ws_q.cell(row=qr, column=2, value=f'P-OFF (a printed name fits it — {status} in the system)')
+            ws_q.cell(row=qr, column=3, value=grp)
+            ws_q.cell(row=qr, column=4, value=dish)
+            if len(sysp) == 1:
+                _qprice(qr, 5, next(iter(sysp.values())))
+            elif sysp:
+                ws_q.cell(row=qr, column=5, value=' / '.join(f'{v} {p_:.2f}' for v, p_ in sysp.items()))
+            single, text = _paper_prices(ms[0].get('Prices'))
+            if len(ms) == 1 and single is not None:
+                _qprice(qr, 7, single)
+            elif len(ms) == 1 and text:
+                ws_q.cell(row=qr, column=7, value=text)
+            items = []
+            for m in ms:
+                tx = ', '.join(x.strip().replace('=$', ' ') for x in str(m.get('Prices') or '').split(',') if x.strip())
+                where = {'P1': f"not matched — its row is {m.get('Questionnaire', '')}",
+                         'part': 'part of that printed name; the other part was compared with a live dish',
+                         'loose': f"it was compared with the live dish '{m.get('Compared With', '')}' "
+                                  f"(a loose match) — check which one the paper means"}.get(
+                    m.get('Kind', ''), m.get('Kind', ''))
+                items.append(f"'{m.get('Paper Name', '')}'"
+                             + (f" ({m.get('Menu Section', '')}" + (f', {tx}' if tx else '') + ')'
+                                if m.get('Menu Section') or tx else '')
+                             + f" — {where}")
+            c = ws_q.cell(row=qr, column=DETAILS_COL, value=(
+                f"The paper prints {'; '.join(items)}. The system has a dish '{dish}' that is NOT live — "
+                f"{ms[0].get('Detail', '') or status}. Nothing was written on its grey row. If the paper means "
+                f"this dish, it is not a new dish: {_how(status)}. If it does not, answer the other row and "
+                f"leave this one."))
+            c.font = EDIT_FONT
+            qr += 1
+        rest = sorted(off_dishes - asked)
+        if rest or empty_groups:
+            kinds = defaultdict(int)
+            for d_ in rest:
+                kinds[dish_state.get(d_, {}).get('Status', '?')] += 1
+            ws_q.cell(row=qr, column=1, value='P-OFF-0')
+            ws_q.cell(row=qr, column=2, value='P-OFF (not live, no printed name fits it)')
+            ws_q.cell(row=qr, column=3, value='(all)')
+            ws_q.cell(row=qr, column=4, value=f'{len(rest)} dish(es)')
+            ws_q.cell(row=qr, column=DETAILS_COL, value=(
+                (f"{len(rest)} more dish(es) are in the system but not live, and no printed name fits "
+                 f"them ({', '.join(f'{k}: {n}' for k, n in sorted(kinds.items()))}): "
+                 f"{', '.join(rest[:40])}{f' (+{len(rest) - 40} more)' if len(rest) > 40 else ''}. "
+                 f"They are the grey rows of the Dish Item tab. Nothing to do unless the client wants one "
+                 f"back — then write it in Notes → Wonka on this row. " if rest else '')
+                + (f"Dish groups without any dish: {', '.join(empty_groups)}." if empty_groups else '')))
+            qr += 1
 
     # --- Section: P-COLUMN (inferred variant-column routing) --- verify
     # Paper price's variant column was blank in the system row, so it was
@@ -874,6 +1016,15 @@ def main():
             how = (f"type the price into this dish's empty '{size}' cell on the Dish Item tab (Part 2 adds "
                    f"a new price there)" if size in var_cols else
                    f"this menu has no '{size}' column — ask Wonka in Notes → Wonka")
+            if not sizes and dish in off_dishes:
+                # the system dish has no price on the row Part 2 writes (not live, see P-OFF)
+                ws_q.cell(row=qr, column=DETAILS_COL, value=(
+                    f"The paper prints a '{size}' price for this dish. The system has the dish but with NO "
+                    f"price on the row Part 2 writes (it is not live — see P-OFF), so nothing was compared or "
+                    f"written. "
+                    f"To give it this price, {how}; otherwise leave it."))
+                qr += 1
+                continue
             ws_q.cell(row=qr, column=DETAILS_COL, value=(
                 f"The paper prints a '{size}' price for this dish, but the system dish has no '{size}' "
                 f"price{f' (its sizes: {sizes})' if sizes else ''} — nothing was compared or written."
@@ -1086,15 +1237,129 @@ def main():
             for ci in range(3, max(len(h) for _n, h, _i in fs_blocks) + 1):
                 ws_fs.column_dimensions[get_column_letter(ci)].width = 18
 
+    # ── Price Rules tab (reference) ───────────────────────────────
+    # Every modifier_rule / dish_rule row that carries a price (Menu Preview
+    # 'price_rules', action1). A rule sets a price in ONE case — a dish, a
+    # size, "With …" — and stands over the modifier's own price, so changing a
+    # modifier on Modifier Summary does not change it. Part 2 never writes
+    # these rows from this tab: a rule is edited on the Modifier Rule tab when
+    # it is listed there, else asked for in this tab's Notes → Wonka column.
+    rule_rows = _sheet_dicts(wb_2a, 'price_rules')
+    rules_of_item = defaultdict(list)       # modifier item → [Price Rules sheet row]
+    rules_of_group = defaultdict(list)      # modifier group (rule names no item) → [sheet row]
+    RULES_HDR_ROW = 4
+    if rule_rows:
+        # the modifier's own price, to show next to each rule
+        item_prices = {}
+        if mod_rows:
+            _mh = [str(c).strip() if c else '' for c in mod_rows[0]]
+            for r in mod_rows[1:]:
+                mn_ = str(r[2]).strip() if len(r) > 2 and r[2] else ''
+                if mn_ and mn_ not in item_prices:
+                    item_prices[mn_] = {_mh[ci]: _parse(r[ci]) for ci in range(4, min(len(_mh), len(r)))
+                                        if _parse(r[ci]) is not None}
+        ws_pr = wb_out.create_sheet(RULES_TAB)
+        ws_pr.cell(row=1, column=1, value=(
+            'PRICE RULES — for reference. A rule sets a price in ONE case (a dish, a size, "With …") and '
+            'stands over the modifier\'s own price.')).font = Font(bold=True, size=12)
+        ws_pr.cell(row=2, column=1, value=(
+            'Part 2 does not read prices on this tab. To change a rule: edit it on the Modifier Rule tab if '
+            'column "Where to change it" says so; otherwise write the new price in Notes → Wonka on its row. '
+            'Changing a modifier on Modifier Summary does NOT change a rule listed here.')).font = Font(
+            italic=True, color='7F6000')
+        pr_hdr = ['#', 'Kind', 'Enabled', 'Price', 'Start price', 'From qty', 'Dish Group', 'Dish', 'Size',
+                  'Modifier Group', 'Modifier Item', 'With / No …', 'Other conditions',
+                  "Modifier's own price", 'Where to change it', NOTES_HEADER, '_ref_key']
+        for ci, h in enumerate(pr_hdr, 1):
+            c = ws_pr.cell(row=RULES_HDR_ROW, column=ci, value=h)
+            c.font = HEADER_FONT
+            c.fill = NOTES_FILL if h == NOTES_HEADER else HEADER_FILL
+        for i, d in enumerate(rule_rows, 1):
+            row = RULES_HDR_ROW + i
+            price, start = _parse(d.get('Price')), _parse(d.get('Start Price'))
+            item, mgrp, size = d.get('Modifier Item', ''), d.get('Modifier Group', ''), d.get('Size', '')
+            own = ''
+            if item:
+                ip = item_prices.get(item)
+                if ip is None:
+                    own = 'none (not on Modifier Summary)'
+                elif not ip:
+                    own = 'no price'
+                elif size and size in ip:
+                    own = f'{ip[size]:.2f}'
+                else:
+                    lo, hi = min(ip.values()), max(ip.values())
+                    own = f'{lo:.2f}' if abs(hi - lo) < 0.005 else f'{lo:.2f}–{hi:.2f}'
+            vals = [i, d.get('Kind', ''), d.get('Enabled', ''), price, start, d.get('From Qty', ''),
+                    d.get('Dish Group', ''), d.get('Dish', ''), size, mgrp, item, d.get('Pre-modifier', ''),
+                    d.get('Other Conditions', ''), own, 'Notes → Wonka (this tab)', None,
+                    f"{d.get('Kind', '')}|{d.get('Raw Row', '')}"]
+            for ci, val in enumerate(vals, 1):
+                if val in ('', None):
+                    continue
+                c = ws_pr.cell(row=row, column=ci, value=val)
+                if ci in (4, 5):
+                    c.number_format = '0.00'
+            if str(d.get('Enabled', '')).upper() == 'FALSE':
+                for ci in range(1, 16):
+                    ws_pr.cell(row=row, column=ci).font = Font(color='7F7F7F', italic=True)
+            if d.get('Kind', '') == 'modifier rule':
+                if item:
+                    rules_of_item[item].append(row)
+                elif mgrp:
+                    rules_of_group[mgrp].append(row)
+        # Nothing typed here is lost without a word (2026-11-18, after review): the tab
+        # is for reference — Part 2 never writes a rule from it — so a changed Enabled /
+        # Price / Start price / From qty cell turns RED at once, and Part 2 reports it.
+        # Hidden: each row's '#' and what each cell held (R–V), and helper cells
+        # (W–Z) that look the baseline up by the row's own '#' (right after a sort too).
+        first, last = RULES_HDR_ROW + 1, RULES_HDR_ROW + len(rule_rows)
+        hidden_font = Font(color='FFFFFF', size=8)
+        watched = [(3, 'Enabled'), (4, 'Price'), (5, 'Start price'), (6, 'From qty')]
+        ws_pr.cell(row=RULES_HDR_ROW, column=18, value='_ref:#').font = HEADER_FONT
+        for k, (ci, h) in enumerate(watched):
+            ws_pr.cell(row=RULES_HDR_ROW, column=19 + k, value=f'_ref:{h}').font = HEADER_FONT
+            ws_pr.cell(row=RULES_HDR_ROW, column=23 + k, value=f'_cf:{h}').font = HEADER_FONT
+        for row in range(first, last + 1):
+            ws_pr.cell(row=row, column=18, value=ws_pr.cell(row=row, column=1).value).font = hidden_font
+            for k, (ci, h) in enumerate(watched):
+                v = ws_pr.cell(row=row, column=ci).value
+                b = ws_pr.cell(row=row, column=19 + k, value=v)
+                b.font, b.number_format = hidden_font, ws_pr.cell(row=row, column=ci).number_format
+                bl = get_column_letter(19 + k)
+                ix = f'INDEX(${bl}${first}:${bl}${last},MATCH($A{row},$R${first}:$R${last},0))'
+                ws_pr.cell(row=row, column=23 + k, value=f'=IFERROR(IF({ix}="","",{ix}),"")').font = hidden_font
+        from openpyxl.formatting.rule import FormulaRule
+        for k, (ci, h) in enumerate(watched):
+            col, ref = get_column_letter(ci), get_column_letter(23 + k)
+            c_, r_ = f'{col}{first}', f'${ref}{first}'
+            ws_pr.conditional_formatting.add(f'{col}{first}:{col}{last}', FormulaRule(formula=[
+                f'IF(ISNUMBER({c_}),IF(ISNUMBER({r_}),ROUND({c_},2)<>ROUND({r_},2),TRUE),'
+                f'LOWER(TRIM({c_}&""))<>LOWER(TRIM({r_}&"")))'], fill=INVALID_FILL, font=INVALID_FONT,
+                stopIfTrue=True))
+        ws_pr.cell(row=3, column=1, value=(
+            'DO NOT TYPE in Enabled / Price / Start price / From qty — a changed cell turns red and is NOT '
+            'applied (Part 2 reports it).')).font = Font(bold=True, color='C00000')
+        ws_pr.freeze_panes = ws_pr.cell(row=RULES_HDR_ROW + 1, column=1)
+        for col, w in zip('ABCDEFGHIJKLMNOP', (5, 13, 9, 9, 10, 9, 20, 30, 11, 24, 28, 12, 30, 18, 24, 44)):
+            ws_pr.column_dimensions[col].width = w
+        for col in 'QRSTUVWXYZ':
+            ws_pr.column_dimensions[col].hidden = True
+        ws_pr.sheet_properties.tabColor = '7F7F7F'
+
     # ── Modifier Summary tab ─────────────────────────────────────
     # One row per unique modifier item (de-duplicated from per-dish-group
     # replication in the modifier tab). Specialists use this during the
     # client callback to confirm/update modifier upcharge prices.
     #
-    # Filters out:
-    #   - Entire modifier groups where ALL items are $0.00 (e.g., Taste)
-    #   - Individual items that are $0.00 across all variants (e.g., free sauces)
-    # This typically reduces 500+ rows to ~30-70 actionable rows.
+    # Every modifier item of the system that has a price is listed — $0.00
+    # counts (available, no charge); an item with no value in any size is not
+    # listed in the system, so not here (2026-11-18):
+    #   - first the ones that cost something today — the ~30-70 actionable
+    #     rows, in the same order as before;
+    #   - then the ones at $0.00 (whole $0.00 groups like Taste, free items),
+    #     ordinary visible rows. Type a price there to start charging.
+    # A modifier in no modifier group is listed under NO_MOD_GROUP.
 
     ws_ms = wb_out.create_sheet('Modifier Summary')
     ws_ms.freeze_panes = 'A2'  # freeze header row
@@ -1113,11 +1378,11 @@ def main():
     from collections import OrderedDict as _OD
     seen_items = _OD()  # (mg, mn) → {variant: price_str}
     for r in mod_rows[1:]:
-        mg = str(r[1]).strip() if r[1] else ''
-        mn = str(r[2]).strip() if r[2] else ''
-        if not mn or not mg:
+        mg = str(r[1]).strip() if len(r) > 1 and r[1] else ''
+        mn = str(r[2]).strip() if len(r) > 2 and r[2] else ''
+        if not mn:
             continue
-        key = (mg, mn)
+        key = (mg or NO_MOD_GROUP, mn)
         if key in seen_items:
             continue
         prices = {}
@@ -1126,36 +1391,33 @@ def main():
                 prices[v] = str(r[ci]).strip()
         seen_items[key] = prices
 
-    # Identify all-$0 groups (skip entirely)
+    # Identify all-$0 groups (they go after the priced rows as a whole)
     group_all_prices = defaultdict(set)
     for (mg, mn), prices in seen_items.items():
         group_all_prices[mg].update(prices.values())
     all_zero_groups = {mg for mg, vals in group_all_prices.items()
                        if all(v == '$0.00' for v in vals)}
 
-    # Write headers — Modifier Group, Modifier Item, then variant columns, then Notes
+    # Write headers — Modifier Group, Modifier Item, then variant columns, Price rules, Notes
     var_list = list(mod_var_indices.keys())
-    ms_headers = ['Modifier Group', 'Modifier Item'] + var_list + ['Notes']
+    ms_headers = ['Modifier Group', 'Modifier Item'] + var_list + ([RULES_COL] if rule_rows else []) + ['Notes']
     for ci, h in enumerate(ms_headers, 1):
         # Req 1: standardise header row 1 to the same fill as the price tab.
         c = ws_ms.cell(row=1, column=ci, value=h)
         c.font = HEADER_FONT
         c.fill = HEADER_FILL
+    if rule_rows:
+        ws_ms.cell(row=1, column=3 + len(var_list)).comment = Comment(
+            'A price rule sets this modifier\'s price in one case (a dish, a size, "With …") and stands '
+            'over the price on this row. See the Price Rules tab; changing this row does not change the rule.',
+            'menu-change')
 
     ms_row = 2
     ms_item_count = 0
     ms_group_rows = defaultdict(list)   # modifier group → its Modifier Summary rows
 
-    for (mg, mn), prices in seen_items.items():
-        # Skip all-$0 groups
-        if mg in all_zero_groups:
-            continue
-        # Skip individual items where all prices are $0.00
-        if all(v == '$0.00' for v in prices.values()):
-            continue
-
-        ms_item_count += 1
-
+    def _ms_write(mg, mn, prices):
+        nonlocal ms_row
         # Column A: Modifier Group
         ws_ms.cell(row=ms_row, column=1, value=mg)
         # Column B: Modifier Item
@@ -1165,9 +1427,30 @@ def main():
             price_val = prices.get(v, '')
             if price_val:
                 ws_ms.cell(row=ms_row, column=3 + vi, value=price_val)
-        # Notes column left blank for specialist (Claude does NOT read this in Part 2)
+        if rule_rows:
+            hits = rules_of_item.get(mn, []) + (rules_of_group.get(mg, []) if mg != NO_MOD_GROUP else [])
+            if hits:
+                c = ws_ms.cell(row=ms_row, column=3 + len(var_list),
+                               value=f"{len(hits)} rule{'s' if len(hits) != 1 else ''} → row {min(hits)}")
+                c.hyperlink = Hyperlink(ref=c.coordinate, location=f"'{RULES_TAB}'!A{min(hits)}")
+                c.font = Font(color='0563C1', underline='single')
+        # Notes column left blank for the specialist (Part 2 hands a note there to Wonka)
         ms_group_rows[mg].append(ms_row)
         ms_row += 1
+
+    free_items = []
+    for (mg, mn), prices in seen_items.items():
+        # (a modifier with no value in any size is not in the Menu Preview — action1)
+        # $0.00 groups and items that cost nothing today → after the priced rows
+        if mg in all_zero_groups or all(v == '$0.00' for v in prices.values()):
+            free_items.append((mg, mn, prices))
+            continue
+        ms_item_count += 1
+        _ms_write(mg, mn, prices)
+    ms_free_count = len(free_items)
+    # the $0.00 ones: ordinary visible rows (no label row, no fold)
+    for mg, mn, prices in free_items:
+        _ms_write(mg, mn, prices)
 
     # P-ABS rows priced by a required choice: point at that choice's rows here.
     for q_row, mg, variant, evidence in pabs_group_rows:
@@ -1191,7 +1474,9 @@ def main():
     ws_ms.column_dimensions['B'].width = 35
     for idx in range(3, 3 + len(var_list)):
         ws_ms.column_dimensions[get_column_letter(idx)].width = 12
-    notes_col_idx = 3 + len(var_list)
+    notes_col_idx = 3 + len(var_list) + (1 if rule_rows else 0)
+    if rule_rows:
+        ws_ms.column_dimensions[get_column_letter(notes_col_idx - 1)].width = 18
     ws_ms.column_dimensions[get_column_letter(notes_col_idx)].width = 30
 
     # Column widths for price/modifier
@@ -1219,7 +1504,7 @@ def main():
     APRICOT_FILL = PatternFill(start_color='FBCEB1', end_color='FBCEB1', fill_type='solid')
 
     def _apply_edit_tracking_gsheets(ws_target, var_col_indices, entry_rules=False, sys_values=None,
-                                     allow_negative=False):
+                                     allow_negative=False, status=None):
         """
         Add hidden reference columns on the same sheet and apply apricot CF.
         Google Sheets compatible (no cross-sheet references).
@@ -1263,6 +1548,17 @@ def main():
                 if kv not in (None, ''):
                     ws_target.cell(row=ri, column=kc, value=str(kv)).font = GREY_FONT
             ws_target.column_dimensions[get_column_letter(kc)].hidden = True
+        if status is not None:
+            # not a row key: why the dish was not live at Part 1 ('unavailable',
+            # 'no price' …) — Part 2 says so when the specialist strikes it
+            sc = key_ci + 2
+            hc = ws_target.cell(row=1, column=sc, value='_ref_key:status')
+            hc.font = GREY_FONT
+            hc.fill = GREY_FILL
+            for ri, text in status.items():
+                if text:
+                    ws_target.cell(row=ri, column=sc, value=text).font = GREY_FONT
+            ws_target.column_dimensions[get_column_letter(sc)].hidden = True
 
         # The row's _ref_ cells of its non-tray sizes ("$R2:$T2,$V2"), for the
         # new-price rule: a price typed into an empty cell at 10× the item's
@@ -1393,7 +1689,8 @@ def main():
             formula=[f'LOWER(TRIM({letter}2&""))="x"'], fill=X_FILL, font=X_FONT, stopIfTrue=True))
 
     # Apply edit tracking to price tab
-    _apply_edit_tracking_gsheets(ws, price_var_indices, entry_rules=True, sys_values=sys_prices)
+    _apply_edit_tracking_gsheets(ws, price_var_indices, entry_rules=True, sys_values=sys_prices,
+                                 status=row_status)
 
     # Apply edit tracking to modifier summary tab
     if 'Modifier Summary' in [s.title for s in wb_out.worksheets]:
@@ -1403,7 +1700,7 @@ def main():
         # Treat any non-metadata, non-reference column as a variant — this
         # adapts to whatever variant columns the restaurant actually uses
         # (sushi: 'Roll', bento: 'Dinner', combo sets: 'Seapark', etc.).
-        ms_meta_cols = {'Modifier Group', 'Modifier Item', 'Notes'}
+        ms_meta_cols = {'Modifier Group', 'Modifier Item', 'Notes', RULES_COL}
         ms_var_indices = []
         for i, h in enumerate(ms_headers_out):
             h_str = str(h).strip() if h else ''
@@ -1437,7 +1734,7 @@ def main():
     # Modifier Rule (added by compare), Fried Specialty.
     # The raw 'Modifier' tab (Part 2 input) and any others fall after these.
     _tab_order = ['Summary', 'Dish Item', 'Questionnaire', 'Modifier Summary',
-                  'Modifier Rule', 'Fried Specialty', CODE_TAB]
+                  'Modifier Rule', 'Fried Specialty', CODE_TAB, RULES_TAB]
     _present = wb_out.sheetnames
     _ordered = [n for n in _tab_order if n in _present]
     _rest = [n for n in _present if n not in _ordered]
@@ -1455,7 +1752,13 @@ def main():
     print(f"  (Excluded from match rate: {excluded_items} items — Drinks, Sauces, Side Orders)")
     print(f"  Price changes: {len(diffs)} ({len(inc)} increases, {len(dec)} decreases)")
     print(f"  Confirmed no change (green): {confirmed_no_change}")
-    print(f"  Modifier Summary items: {ms_item_count}")
+    print(f"  Modifier Summary items: {ms_item_count}"
+          + (f" (+{ms_free_count} at 0.00, listed after the priced ones)" if ms_free_count else ''))
+    if rule_rows:
+        print(f"  Price Rules tab: {len(rule_rows)} priced rule row(s) (reference)")
+    if off_items:
+        print(f"  In the system but not live (grey rows, P-OFF): {off_items} row(s); a printed name fits: "
+              f"{len({d['Dish Name'] for d in off_matches})}")
     if dec:
         print(f"\n  ⚠ DECREASES DETECTED:")
         for d in dec:

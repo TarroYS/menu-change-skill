@@ -292,6 +292,26 @@ def _dish_item_styles(path):
     return changed, percent
 
 
+def cleared_line(c):
+    """One emptied Dish Item cell, in words (part2_report.py words it the same
+    way). A dish listed under two dish groups has two rows for one live price:
+    the line says what became of that price, never only what the cell held."""
+    head = f"{c.get('tab') or 'Dish Item'} row {c.get('row')} {c.get('name', '')} [{c.get('variant', '')}]: "
+    rows = ', '.join(f"row {o.get('row')} ({o.get('group', '')})" for o in c.get('other_rows') or [])
+    if c.get('changed_by_other_row'):
+        now = c.get('live_now')
+        return (head + f"emptied (it held {c.get('was', '')}) — the dish is also on {rows}, and what was typed "
+                f"there was applied: " + (f"live is now {now}" if now else
+                                           ("the code was removed" if c.get('tab') == 'Dish Code'
+                                            else "the live price was removed")))
+    line = head + f"held {c.get('was', '')}" + (" (Part 1's new price — NOT applied)" if c.get('part1_change') else '')
+    if c.get('live'):
+        line += f"; live stays {c['live']}"
+    if rows:
+        line += f" — the same dish on {rows} is held with it (one dish, one price)"
+    return line
+
+
 def _split(insts, v, changed, percent=frozenset()):
     """The rows of one dish (a dish listed under two dish groups has two rows
     but is ONE live dish) for variant v → (edits, script, invalid).
@@ -302,16 +322,23 @@ def _split(insts, v, changed, percent=frozenset()):
              Part 1 changed the price, i.e. _ref_ ≠ the hidden _ref_sys_ system
              price (older reports: the blue / pink / purple fill);
     invalid— rows the specialist typed something that is not a price into.
+    cleared— rows whose cell the specialist EMPTIED (it held a price at Part 1):
+             no instruction (G1 — only x removes a price), but never silent:
+             (row, group, the price it held, Part 1 had changed it?).
     A report without _ref_ columns: only an x counts as an edit, and every
     untouched value counts as a change (the pre-2026-09-30 behaviour)."""
-    edits, script, invalid = [], [], []
+    edits, script, invalid, cleared = [], [], [], []
     for ri, grp, cells in insts:
         raw, ref, has_ref, sys_, has_sys = cells.get(v, (None, None, False, None, False))
         kind, num = _entry(raw)
         if kind == 'price' and (ri, v) in percent:
             kind = 'invalid'            # typed as a percentage
         if kind == 'blank':
-            continue                    # a cleared cell is no instruction (G1)
+            # a cleared cell is no instruction (G1) — reported, so the
+            # specialist knows the price stayed
+            if has_ref and not _is_blank(ref):
+                cleared.append((ri, grp, ref, has_sys and not _same(ref, sys_)))
+            continue
         edited = (not _same(raw, ref)) if has_ref else (kind == 'x')
         if kind == 'invalid':
             if edited or not has_ref:
@@ -325,7 +352,7 @@ def _split(insts, v, changed, percent=frozenset()):
             # purple fill; without _ref_ columns at all: always.
             chg = (not _same(ref, sys_)) if has_sys else ((ri, v) in changed if has_ref else True)
             script.append((ri, grp, kind, num, False, chg))
-    return edits, script, invalid
+    return edits, script, invalid, cleared
 
 
 def _is_root_row(row) -> bool:
@@ -685,6 +712,7 @@ def main():
     # Hidden 'Part 2 Intent' sheet (action4): the Modifier Summary new cells /
     # removals action5 may write, plus conflicts and ignored input to report.
     mod_intent = {}               # (item, variant) → 'price' | 'new' | 'x'
+    mod_intent_val = {}           # (item, variant) → what the specialist typed
     has_intent = INTENT_TAB in wb_4.sheetnames
     if not has_intent and 'Modifier Summary' in wb_4.sheetnames:
         print(f"ERROR: {args.excel_4} has no '{INTENT_TAB}' sheet — it is not action4's Final Review. "
@@ -700,6 +728,8 @@ def main():
             item, var = str(item or '').strip(), str(var or '').strip()
             if kind in ('new', 'x', 'price'):
                 mod_intent[(item, var)] = kind
+                mod_intent_val[(item, var)] = 'x' if kind == 'x' else (
+                    f'{_parse(val):.2f}' if _parse(val) is not None else ('' if val is None else str(val)))
             a4_notes[str(kind)].append({'item': item, 'variant': var,
                                         'value': '' if val is None else str(val),
                                         'detail': str(det or '')})
@@ -814,8 +844,14 @@ def main():
     new_cell_drift = [] # typed over a price that is gone from the live cell
     code_followups = [] # dish codes left on a size whose price was removed / moved
     not_reverted = []   # untouched report prices that differ from live (live moved since Part 1)
+    cleared_cells = []  # report cells the specialist emptied — no instruction by themselves (type x to remove)
+    cleared_track = []  # (entry, raw row, raw column, live price before) — what became of the size is added below
+    code_track = []     # the same for an emptied Dish Code cell (live code before)
+    rule_followups = [] # modifier prices changed here that a live modifier_rule row also prices
     no_price_left = []  # dishes whose every price was removed with x (take off the menu = strike)
     twin_rows = []      # same-name live root rows after the first — never written
+    di_first_mut = {}   # dish → the mutant id (version) of its first row
+    rows_missing = []   # priced dishes with no row in the report (a deleted row, or new since Part 1)
     live_di_variants = set(di_price_cols)
     # Fills are only the fallback for reports without the _ref_sys_ mirror.
     _fills, percent_cells = _dish_item_styles(args.excel_4)
@@ -832,8 +868,28 @@ def main():
     # content since Part 1, so its price/code edit silently goes unapplied.
     di_price_seen = set()
     di_code_seen = set()
+    di_first_id = {}        # dish → root id of its first live row (the one written)
 
     # Walk every data row in dish_item (row 4+, 1-indexed = row 4 onwards)
+    # A size column deleted from the report's Dish Item tab: its hidden baselines are
+    # still there — every Part 1 change in it is reported, never dropped silently.
+    for v in sorted(v_ for v_ in e4_ref_cols if v_ in e4_sys_cols and v_ not in e4_price_variants
+                    and v_ not in e4_price_headers):
+        rc, sc = e4_ref_cols[v], e4_sys_cols[v]
+        for ri, r in enumerate(e4_price_rows[1:], 2):
+            name = str(r[e4_price_name_col]).strip() if e4_price_name_col < len(r) and r[e4_price_name_col] else ''
+            if not name:
+                continue
+            group = str(r[e4_price_group_col]).strip() if e4_price_group_col < len(r) and r[e4_price_group_col] else ''
+            hid = hidden_rows.get((group, name), r) if hidden_rows is not None else r
+            ref, sys_ = (hid[rc] if rc < len(hid) else None), (hid[sc] if sc < len(hid) else None)
+            if _parse(ref) is not None and not _same(ref, sys_):
+                ignored_input.append({'tab': 'Dish Item', 'row': ri, 'name': name, 'group': group, 'variant': v,
+                                      'value': f'{_parse(ref):.2f}',
+                                      'why': f"the '{v}' column was deleted from the Dish Item tab — Part 1's "
+                                             f"change for this size is NOT applied (restore the column and "
+                                             f"re-run Part 2, or ask the specialist)"})
+
     for row_idx in range(4, ws_di.max_row + 1):  # openpyxl is 1-indexed
         row = [ws_di.cell(row=row_idx, column=c+1).value for c in range(ws_di.max_column)]
 
@@ -847,12 +903,25 @@ def main():
         # ── Prices ──
         pending_followups = []      # codes left on a removed / moved price (see below)
         if name in e4_prices and name in di_price_seen:
-            # a second live root row with the same name (an availability /
-            # mutant row, or a twin the report never showed) — never written
-            twin_rows.append({'tab': 'dish_item', 'name': name, 'row': row_idx})
+            # a second live root row with the same name — never written. A row
+            # that repeats the dish's own root id is the same dish (it carries
+            # an availability entry): nothing to say. Another root id is a twin
+            # the report cannot reach: noted.
+            if str(row[0]).strip() != di_first_id.get(name):
+                twin_rows.append({'tab': 'dish_item', 'name': name, 'row': row_idx})
+            else:
+                # the same dish: a later row with its OWN prices — another version (its own
+                # mutant id) or a priced continuation row — is never written: said so
+                priced = [v for v, c_ in di_price_cols.items() if c_ < len(row) and _parse(row[c_]) is not None]
+                mut = str(row[1]).strip() if len(row) > 1 and row[1] is not None else ''
+                if priced:
+                    twin_rows.append({'tab': 'dish_item', 'name': name, 'row': row_idx, 'sizes': priced,
+                                      'kind': 'version' if mut and mut != di_first_mut.get(name) else 'later row'})
             continue
         if name in e4_prices:
             di_price_seen.add(name)
+            di_first_id[name] = str(row[0]).strip()
+            di_first_mut[name] = str(row[1]).strip() if len(row) > 1 and row[1] is not None else ''
             insts = e4_prices[name]
             item_changed = False
             row_removed, row_added = [], []     # for the dish-code follow-up
@@ -861,10 +930,20 @@ def main():
                     continue
                 old_val = ws_di.cell(row=row_idx, column=ci+1).value
                 old_p = _parse(old_val)
-                edits, script, invalid = _split(insts, v, part1_changed, percent_cells)
+                edits, script, invalid, emptied = _split(insts, v, part1_changed, percent_cells)
                 for ri, grp, raw in invalid:
                     ignored_input.append({'tab': 'Dish Item', 'row': ri, 'name': name, 'group': grp,
                                           'variant': v, 'value': str(raw), 'why': 'not a valid price'})
+                for ri, grp, held_, was_change in emptied:
+                    rec = {'tab': 'Dish Item', 'row': ri, 'name': name, 'group': grp,
+                           'variant': v, 'was': _fmt(_parse(held_)) or str(held_),
+                           'part1_change': bool(was_change),
+                           'live': _fmt(old_p) if old_p is not None else ''}
+                    others = [{'row': r_, 'group': g_} for r_, g_, _c in insts if r_ != ri]
+                    if others:          # the dish is listed under another dish group too
+                        rec['other_rows'] = others
+                    cleared_cells.append(rec)
+                    cleared_track.append((rec, row_idx, ci, old_p))
                 if edits:
                     distinct = {(k, n) for _r, _g, k, n, _b, _c in edits}
                     if len(distinct) > 1:
@@ -878,6 +957,14 @@ def main():
                         dup_resolved.append({'dish': name, 'variant': v,
                                              'used_rows': [r_ for r_, *_x in edits]})
                 else:
+                    if invalid or emptied:
+                        # A copy of this dish holds something that is not a price,
+                        # or was emptied (both reported above): what the specialist
+                        # meant for this size is unknown, so it is HELD — an
+                        # untouched copy's Part 1 price is not written either.
+                        # (One row or two, the same: a refused cell never lets
+                        # Part 1's value through.)
+                        continue
                     # Untouched rows: only a price Part 1 CHANGED (blue / pink /
                     # purple) is an instruction; an unchanged snapshot that now
                     # differs from live = the live price moved since Part 1 —
@@ -1008,12 +1095,19 @@ def main():
             # an edit in a report size the live menu does not have (a template
             # column) cannot land — report it, never drop it silently
             for v in sorted(e4_price_variants - live_di_variants):
-                edits_, _s, invalid_ = _split(insts, v, part1_changed, percent_cells)
+                edits_, script_, invalid_, _c = _split(insts, v, part1_changed, percent_cells)
                 for r_, g_, k_, n_, _b, _c in edits_:
                     ignored_input.append({'tab': 'Dish Item', 'row': r_, 'name': name, 'group': g_,
                                           'variant': v, 'value': 'x' if k_ == 'x' else str(n_),
                                           'why': f"the live menu has no '{v}' size — the scripts "
                                                  f"cannot add a size column (ask Wonka)"})
+                if not edits_:
+                    for r_, g_, k_, n_, _b, chg in script_:
+                        if k_ == 'price' and chg:
+                            ignored_input.append({'tab': 'Dish Item', 'row': r_, 'name': name, 'group': g_,
+                                                  'variant': v, 'value': f'{n_:.2f}',
+                                                  'why': f"Part 1's change — but the live menu has no '{v}' size "
+                                                         f"(any more): NOT applied (ask Wonka)"})
                 for r_, g_, raw_ in invalid_:
                     ignored_input.append({'tab': 'Dish Item', 'row': r_, 'name': name, 'group': g_,
                                           'variant': v, 'value': str(raw_), 'why': 'not a valid price'})
@@ -1054,8 +1148,21 @@ def main():
                 for r_, g_, c_ in e4_codes[name]:
                     raw, ref = c_.get(v, (None, None))
                     kind, code = _code_entry(raw)
+                    if kind == 'blank' and _norm_code(ref):
+                        # emptied: no instruction (x removes a code) — but never silent
+                        ci_ = di_code_cols.get(v)
+                        live_ = _norm_code(ws_di.cell(row=row_idx, column=ci_ + 1).value) if ci_ is not None else ''
+                        rec = {'tab': CODE_TAB, 'row': r_, 'name': name, 'group': g_, 'variant': v,
+                               'was': _norm_code(ref), 'part1_change': False, 'live': live_}
+                        others = [{'row': r2, 'group': g2} for r2, g2, _c in e4_codes[name] if r2 != r_]
+                        if others:
+                            rec['other_rows'] = others
+                        cleared_cells.append(rec)
+                        if ci_ is not None:
+                            code_track.append((rec, row_idx, ci_, live_))
+                        continue
                     if kind == 'blank' or (kind != 'invalid' and _norm_code(raw) == _norm_code(ref)):
-                        continue                          # cleared or untouched: no instruction
+                        continue                          # untouched: no instruction
                     if kind == 'invalid':
                         ignored_input.append({'tab': CODE_TAB, 'row': r_, 'name': name, 'group': g_,
                                               'variant': v, 'value': str(raw),
@@ -1120,6 +1227,43 @@ def main():
             if cc_ is not None and _norm_code(ws_di.cell(row=row_idx, column=cc_ + 1).value) == f_['code']:
                 code_followups.append(f_)
 
+    # An emptied cell says nothing by itself — but a dish listed under two dish
+    # groups has another row for the same size. Say what became of the size,
+    # read back from the cell just written: changed by what was typed on the
+    # other row, or held together with it. (The line used to say "live stays"
+    # in both cases.)
+    for rec, r_, ci_, was_p in cleared_track:
+        now_p = _parse(ws_di.cell(row=r_, column=ci_ + 1).value)
+        if (now_p is None) != (was_p is None) or (now_p is not None and abs(now_p - was_p) > 0.001):
+            rec['changed_by_other_row'] = True
+            rec['live_now'] = _fmt(now_p) if now_p is not None else ''
+    for rec, r_, ci_, was_c in code_track:
+        now_c = _norm_code(ws_di.cell(row=r_, column=ci_ + 1).value)
+        if now_c != was_c:
+            rec['changed_by_other_row'] = True
+            rec['live_now'] = now_c
+
+    # Since 2026-11-18 the report lists every dish the system lists — every dish with a
+    # value in some size ($0.00 counts; a dish with NO value on any of its rows is not
+    # listed, in the system or the report). A priced dish with no row in the report is a
+    # deleted row (Part 1's changes on it are lost) or a dish added / priced since Part 1.
+    # Said so.
+    if '_ref_key:status' in e4_price_headers:
+        first_row_, priced_ = {}, set()
+        for row_idx, row in enumerate(ws_di.iter_rows(min_row=4, values_only=True), 4):
+            row = list(row)
+            if not _is_root_row(row):
+                continue
+            nm = str(row[di_name_col]).strip() if di_name_col is not None and di_name_col < len(row) and row[di_name_col] else ''
+            if not nm or nm in e4_prices:
+                continue
+            first_row_.setdefault(nm, row_idx)
+            if any(_parse(row[ci]) is not None for ci in di_price_cols.values() if ci < len(row)):
+                priced_.add(nm)
+        for nm, row_idx in first_row_.items():
+            if nm in priced_:
+                rows_missing.append({'tab': 'dish_item', 'name': nm, 'row': row_idx})
+
     # ── Update modifier_item tab ──────────────────────────────────
     ws_mi = wb_raw['modifier_item']
     mi_rows_all = list(ws_mi.iter_rows(values_only=True))
@@ -1136,8 +1280,10 @@ def main():
 
     mod_changes = 0
     mod_cells = 0
+    mod_written = []    # (item, size, old price, new price / None = removed) written to modifier_item
     mi_seen = set()
     mi_first = {}       # item → its first live root row (the one the report shows)
+    mi_first_id = {}    # item → root id of that row
 
     for row_idx in range(4, ws_mi.max_row + 1):
         row = [ws_mi.cell(row=row_idx, column=c+1).value for c in range(ws_mi.max_column)]
@@ -1150,10 +1296,14 @@ def main():
             continue
         mi_seen.add(name)
         is_first = mi_first.setdefault(name, row_idx) == row_idx
+        if is_first:
+            mi_first_id[name] = str(row[0]).strip()
         if has_intent and not is_first:
             # the report shows the FIRST live row of this name only; a same-name
-            # twin is never written (its own price stays)
-            if any((name, v) in mod_intent for v in mi_price_cols):
+            # twin is never written (its own price stays). A row repeating the
+            # item's own root id (an availability entry) is the same item.
+            if str(row[0]).strip() != mi_first_id.get(name) and \
+                    any((name, v) in mod_intent for v in mi_price_cols):
                 twin_rows.append({'tab': 'modifier_item', 'name': name, 'row': row_idx})
             continue
 
@@ -1193,6 +1343,7 @@ def main():
                 removed.append({'tab': 'modifier_item', 'row': row_idx, 'col': ci + 1,
                                 'dish': f'{name} (modifier)', 'item': name, 'variant': v,
                                 'old': _fmt(old_p)})
+                mod_written.append((name, v, old_p, None))
                 item_changed = True
                 continue
             new_p = _parse(new_raw)
@@ -1213,6 +1364,7 @@ def main():
                 added.append({'tab': 'modifier_item', 'row': row_idx, 'col': ci + 1,
                               'dish': f'{name} (modifier)', 'item': name, 'variant': v,
                               'new': new_str})
+                mod_written.append((name, v, None, new_p))
                 item_changed = True
                 continue
             if abs(old_p - new_p) < 0.001:
@@ -1232,6 +1384,7 @@ def main():
                 continue
 
             ws_mi.cell(row=row_idx, column=ci+1, value=_price_str(new_p, old_val))
+            mod_written.append((name, v, old_p, new_p))
             mod_cells += 1
             item_changed = True
 
@@ -1241,8 +1394,86 @@ def main():
     for (item, v), kind in sorted(mod_intent.items()):
         if v not in mi_price_cols:
             ignored_input.append({'tab': 'Modifier Summary', 'name': item, 'variant': v,
-                                  'value': kind, 'why': f"the live menu has no '{v}' size for "
-                                                        f"modifiers — the scripts cannot add one"})
+                                  'value': mod_intent_val.get((item, v), kind),
+                                  'why': f"the live menu has no '{v}' size for "
+                                         f"modifiers — the scripts cannot add one"})
+
+    # The same for a modifier listed under two modifier groups: its emptied
+    # cell on one row, a price typed on the other → the typed price was written
+    # above; the emptied cell's line says so instead of "nothing changed".
+    mod_now = {(i_, v_): n_ for i_, v_, _o, n_ in mod_written}
+    for c in a4_notes.get('cleared', []):
+        if (c['item'], c['variant']) in mod_now:
+            n_ = mod_now[(c['item'], c['variant'])]
+            c['changed_by_other_row'] = True
+            c['live_now'] = _fmt(n_) if n_ is not None else ''
+            c['detail'] = (str(c['detail']).partition('the cell was emptied')[0]
+                           + 'the cell was emptied — this modifier is on another row too, and what was typed '
+                             'there was applied: '
+                           + (f"live is now {c['live_now']}" if c['live_now'] else 'the live price was removed'))
+
+    # A modifier price changed here may also be priced by modifier_rule rows
+    # ("With Lobster Sauce" $2.00, a dish group's own price for it …). A rule
+    # stands over the modifier's own price and is NOT changed by this edit —
+    # never silent: each is listed for Wonka to settle with the specialist.
+    if mod_written and 'modifier_rule' in wb_raw.sheetnames:
+        mr_all = list(wb_raw['modifier_rule'].iter_rows(values_only=True))
+        mh = [str(c).strip() if c else '' for c in mr_all[2]] if len(mr_all) > 2 else []
+        need = ('out_unit_price', 'modifier_item')
+        if all(k in mh for k in need):
+            ix = {k: mh.index(k) for k in ('out_unit_price', 'out_is_enabled', 'dish_group', 'dish_item',
+                                           'variant', 'modifier_group', 'modifier_item', 'premod_item')
+                  if k in mh}
+
+            def _rv(r, k):
+                ci = ix.get(k)
+                return str(r[ci]).strip() if ci is not None and ci < len(r) and r[ci] is not None else ''
+            by_item, by_group = defaultdict(list), defaultdict(list)
+            for rn, r in enumerate(mr_all[3:], 4):
+                # (a disabled rule prices nothing today — it is on the Price Rules tab, not asked about here)
+                if _parse(_rv(r, 'out_unit_price')) is None or _rv(r, 'out_is_enabled').upper() == 'FALSE':
+                    continue
+                if _rv(r, 'modifier_item'):
+                    by_item[_rv(r, 'modifier_item')].append((rn, r))
+                elif _rv(r, 'modifier_group'):
+                    # a rule that names a modifier GROUP prices every item of it (the report's
+                    # "Price rules" column counts it for each of them)
+                    by_group[_rv(r, 'modifier_group')].append((rn, r))
+            groups_of = defaultdict(list)       # modifier item → the modifier groups that list it
+            if by_group and 'modifier_group' in wb_raw.sheetnames:
+                mg_all = list(wb_raw['modifier_group'].iter_rows(values_only=True))
+                gh = [str(c).strip() if c else '' for c in mg_all[2]] if len(mg_all) > 2 else []
+                if 'modifier_group' in gh and 'modifier_item' in gh:
+                    gi_, ii_ = gh.index('modifier_group'), gh.index('modifier_item')
+                    cur_g = ''
+                    for r in mg_all[3:]:
+                        g_ = str(r[gi_]).strip() if gi_ < len(r) and r[gi_] is not None else ''
+                        i_ = str(r[ii_]).strip() if ii_ < len(r) and r[ii_] is not None else ''
+                        cur_g = g_ or cur_g
+                        if cur_g and i_ and cur_g not in groups_of[i_]:
+                            groups_of[i_].append(cur_g)
+            done = set()
+            for item, v, old_p, new_p in mod_written:
+                hits = [(rn, r) for rn, r in by_item.get(item, []) if _rv(r, 'variant') in ('', v)]
+                hits += [(rn, r) for g_ in groups_of.get(item, []) for rn, r in by_group.get(g_, [])
+                         if _rv(r, 'variant') in ('', v)]
+                hits.sort(key=lambda h: h[0])
+                if not hits or (item, v) in done:
+                    continue
+                done.add((item, v))
+                rule_followups.append({
+                    'item': item, 'variant': v,
+                    'old': _fmt(old_p) if old_p is not None else '', 'new': _fmt(new_p) if new_p is not None else '',
+                    'rules': [{'row': rn, 'price': _fmt(_parse(_rv(r, 'out_unit_price'))),
+                               'enabled': _rv(r, 'out_is_enabled'), 'dish_group': _rv(r, 'dish_group'),
+                               'dish': _rv(r, 'dish_item'), 'variant': _rv(r, 'variant'),
+                               'premod': _rv(r, 'premod_item'),
+                               # a rule for the whole modifier group (it names no item)
+                               'modifier_group': '' if _rv(r, 'modifier_item') else _rv(r, 'modifier_group'),
+                               'same_as_old': old_p is not None
+                               and abs(_parse(_rv(r, 'out_unit_price')) - old_p) < 0.001}
+                              for rn, r in hits[:12]],
+                    'more': max(0, len(hits) - 12)})
 
     # ── Save ──────────────────────────────────────────────────────
     wb_raw.save(out)
@@ -1278,8 +1509,10 @@ def main():
     _existing['r_number'] = r_number
     # A new Part 2 result: drop a previous run's modifier_rule block (apply,
     # which always runs after action5, writes its own) so part2_report never
-    # shows stale counts.
+    # shows stale counts — and a previous part2_check.py verdict: it was about
+    # the output this run replaces, the check has to run again.
     _existing.pop('modifier_rule', None)
+    _existing.pop('check', None)
     _existing['action5'] = {
         'dish_item_items_changed': dish_changes,
         'dish_item_cells': dish_cells,
@@ -1313,7 +1546,10 @@ def main():
         },
         'ignored_input': {
             'total': len(ignored_input) + len(a4_notes.get('ignored', [])),
-            'cells': ignored_input + [{'tab': 'Modifier Summary', 'name': c['item'],
+            # (action4 names the tab at the start of its note: the raw 'Modifier' data tab,
+            # which Part 2 never reads for a price, or Modifier Summary)
+            'cells': ignored_input + [{'tab': 'Modifier' if str(c['detail']).startswith('Modifier tab row')
+                                       else 'Modifier Summary', 'name': c['item'],
                                        'variant': c['variant'], 'value': c['value'],
                                        'why': c['detail']} for c in a4_notes.get('ignored', [])],
         },
@@ -1324,8 +1560,21 @@ def main():
                                           for c in a4_notes.get('conflict', [])],
         },
         'new_cell_drift': new_cell_drift,
+        'cleared_cells': {
+            'total': len(cleared_cells) + len(a4_notes.get('cleared', [])),
+            'cells': cleared_cells + [dict({'tab': 'Modifier Summary', 'name': c['item'], 'variant': c['variant'],
+                                            'was': c['value'], 'detail': c['detail']},
+                                           **({'changed_by_other_row': True, 'live_now': c['live_now']}
+                                              if c.get('changed_by_other_row') else {}))
+                                      for c in a4_notes.get('cleared', [])],
+        },
+        'rule_followups': {
+            'total': len(rule_followups),
+            'items': rule_followups,
+        },
         'no_price_left': no_price_left,
         'twin_rows_skipped': twin_rows,
+        'rows_missing': {'total': len(rows_missing), 'rows': rows_missing[:200]},
         'rerun_in_same_dir': rerun,
         'not_reverted': {
             'total': len(not_reverted),
@@ -1346,7 +1595,7 @@ def main():
         print("  !! Part 2 already ran in this directory (part2_summary.json had a result). If its "
               "TSVs were patched (to-tsv), this raw already carries those changes — counts below are "
               "relative to it, and an x you undid shows as drift. Re-fetch into a FRESH directory and "
-              "re-run from step 1 instead (part2.md 4b).")
+              "re-run from step 0 instead (part2.md step 2d).")
     print(f"  dish_item tab: {dish_changes} items changed, {dish_cells} cells updated")
     if added:
         print(f"  NEW prices in empty cells (typed by the specialist): {len(added)}")
@@ -1377,16 +1626,59 @@ def main():
     if ign_all:
         print(f"\n  !! NOT A PRICE — ignored (never applied): {len(ign_all)}")
         for c in ignored_input:
-            print(f"       - Dish Item row {c['row']} {c['name']} [{c['variant']}]: "
+            # (an entry from the Modifier Summary carries no row — this line
+            # used to raise KeyError: 'row' and end action5 with exit 1)
+            where = c.get('tab', 'Dish Item') + (f" row {c['row']}" if c.get('row') else '')
+            print(f"       - {where} {c['name']} [{c['variant']}]: "
                   f"{c['value']!r} — {c['why']}")
         for c in a4_notes.get('ignored', []):
             print(f"       - {c['item']} [{c['variant']}]: {c['value']!r} — {c['detail']}")
+    cleared_all = cleared_cells + a4_notes.get('cleared', [])
+    if cleared_all:
+        print(f"\n  !! EMPTIED CELLS — an emptied cell is not an instruction (to remove a price type x): "
+              f"{len(cleared_all)}")
+        for c in cleared_cells:
+            print(f"       - {cleared_line(c)}")
+        for c in a4_notes.get('cleared', []):
+            print(f"       - {c['item']} (modifier) [{c['variant']}]: "
+                  + ('it held ' if c.get('changed_by_other_row') else 'held ') + f"{c['value']} — {c['detail']}")
+    if rule_followups:
+        print(f"\n  !! PRICE RULES still price these modifiers (NOT changed — a rule stands over the "
+              f"modifier's own price): {len(rule_followups)}")
+        for f_ in rule_followups:
+            print(f"       - {f_['item']} [{f_['variant']}] {f_['old'] or 'no price'} → {f_['new'] or 'removed'}: "
+                  + '; '.join(
+                      f"modifier_rule row {x['row']} {x['price']}"
+                      + (f" ({' / '.join(v_ for v_ in (x['dish'] or x['dish_group'], x['variant'], x['premod']) if v_)})"
+                         if (x['dish'] or x['dish_group'] or x['variant'] or x['premod']) else ' (every dish)')
+                      + (f" [a rule for the whole group {x['modifier_group']}]" if x.get('modifier_group') else '')
+                      + (' = the old price' if x['same_as_old'] else '')
+                      for x in f_['rules'])
+                  + (f" (+{f_['more']} more)" if f_['more'] else ''))
+        print("     Ask the specialist whether those rules should follow; change them with your own tooling.")
     if not_reverted:
         print(f"  Live prices that changed since Part 1 (untouched in the report — kept, NOT "
               f"reverted): {len(not_reverted)}")
     for t in twin_rows:
-        print(f"  NOTE: {t['tab']} row {t['row']} '{t['name']}' is a second live row with that name "
-              f"(availability / twin) — not written; the report's edits went to the first row")
+        if t.get('kind') == 'version':
+            print(f"  NOTE: {t['tab']} row {t['row']} '{t['name']}' is a second VERSION of the dish with its own "
+                  f"prices ({', '.join(t['sizes'])}) — not written: the report's changes went to the first "
+                  f"version only; change the others in wsheet if they should follow")
+        elif t.get('kind') == 'later row':
+            print(f"  NOTE: {t['tab']} row {t['row']} '{t['name']}' — a later row of the dish carries its own "
+                  f"prices ({', '.join(t['sizes'])}); Part 2 writes the dish's first row only — a change to "
+                  f"those sizes is NOT applied there (change it in wsheet)")
+        else:
+            print(f"  NOTE: {t['tab']} row {t['row']} '{t['name']}' is a second live row with that name "
+                  f"(a twin) — not written; the report's edits went to the first row")
+    if rows_missing:
+        print(f"\n  !! PRICED DISHES WITH NO ROW IN THE REPORT — nothing applied for them: {len(rows_missing)} "
+              f"(a row deleted from Dish Item — Part 1's changes on it are lost — or a dish added to the menu "
+              f"since Part 1; ask the specialist)")
+        for t in rows_missing[:30]:
+            print(f"       - {t['name']}")
+        if len(rows_missing) > 30:
+            print(f"       … and {len(rows_missing) - 30} more")
     for c in no_price_left:
         print(f"  !! {c['dish']}: x removed its LAST price ({', '.join(c['removed'])}) — it is left with "
               f"no price. To take a dish off the menu, strike its name instead; confirm with the specialist.")

@@ -22,6 +22,8 @@ conversation transcript, and:
   2. If it is, checks whether the run was completed correctly:
        - `action3_compare_and_merge.py` was actually executed via Bash, AND
        - `price_inference.py` was actually executed via Bash, AND
+       - `report_check.py` was actually executed via Bash (2026-11-18: it
+         checks that everything in the system is in the report), AND
        - an `upload_artifact` call uploaded a file whose name ends in `.xlsx`.
   3. If it's a menu run but NOT completed correctly, it BLOCKS the stop and
      returns an actionable reason telling ACE to run the pipeline.
@@ -57,6 +59,7 @@ MENU_FILE_EXTS = (
 )
 ACTION3_TOKEN = "action3_compare_and_merge"
 INFERENCE_TOKEN = "price_inference.py"
+CHECK_TOKEN = "report_check.py"
 
 # Path fragments that mean a file lives *inside the skill bundle* (reference
 # assets, samples) rather than being a fresh inbound menu the user attached.
@@ -112,10 +115,11 @@ def _iter_tool_uses(transcript_path):
 
 
 def _analyze(transcript_path):
-    """Return (is_menu_run, action3_ran, inference_ran, xlsx_uploaded)."""
+    """Return (is_menu_run, action3_ran, inference_ran, check_ran, xlsx_uploaded)."""
     is_menu_run = False
     action3_ran = False
     inference_ran = False
+    check_ran = False
     xlsx_uploaded = False
 
     for name, payload in _iter_tool_uses(transcript_path):
@@ -137,6 +141,8 @@ def _analyze(transcript_path):
                 action3_ran = True
             if INFERENCE_TOKEN in cmd:
                 inference_ran = True
+            if CHECK_TOKEN in cmd:
+                check_ran = True
 
         # Artifact uploads — did a real .xlsx report go out?
         elif name == "mcp__tarro__upload_artifact":
@@ -146,7 +152,7 @@ def _analyze(transcript_path):
             if target.endswith(".xlsx"):
                 xlsx_uploaded = True
 
-    return is_menu_run, action3_ran, inference_ran, xlsx_uploaded
+    return is_menu_run, action3_ran, inference_ran, check_ran, xlsx_uploaded
 
 
 BLOCK_REASON = (
@@ -155,11 +161,15 @@ BLOCK_REASON = (
     "markdown/prose diff is NOT a valid deliverable. Before stopping you MUST: "
     "(1) run the real pipeline — setup.sh -> wsheet_xlsx_bridge.py to-xlsx -> "
     "action1_raw_to_2a.py -> (OCR JSON) -> action2_ocr_to_2b_0625v2.py -> "
-    "action3_compare_and_merge.py -> price_inference.py --mode apply; "
-    "(2) upload the resulting .xlsx via upload_artifact. Do not delegate the "
-    "price comparison itself to a general subagent — subagents may only OCR "
-    "the images into the OCR JSON. If this is NOT a menu-change run, say so "
-    "explicitly and stop."
+    "action3_compare_and_merge.py -> price_inference.py --mode apply -> "
+    "modifier_rule_pricing.py compare -> report_check.py (must exit 0); "
+    "(2) upload the resulting .xlsx via upload_artifact. If report_check.py "
+    "exits 1 (the report is INCOMPLETE), do NOT upload it: re-run Part 1 from "
+    "a fresh fetch; if it exits 1 again, paste its output for the user, say "
+    "that the report is incomplete and was not sent, and stop. Do not "
+    "delegate the price comparison itself to a general subagent — subagents "
+    "may only OCR the images into the OCR JSON. If this is NOT a menu-change "
+    "run, say so explicitly and stop."
 )
 
 
@@ -180,13 +190,13 @@ def main():
         sys.exit(0)
 
     try:
-        is_menu_run, action3_ran, inference_ran, xlsx_uploaded = _analyze(
+        is_menu_run, action3_ran, inference_ran, check_ran, xlsx_uploaded = _analyze(
             transcript_path
         )
     except Exception:
         sys.exit(0)  # fail open
 
-    if is_menu_run and not (action3_ran and inference_ran and xlsx_uploaded):
+    if is_menu_run and not (action3_ran and inference_ran and check_ran and xlsx_uploaded):
         print(json.dumps({"decision": "block", "reason": BLOCK_REASON}))
         sys.exit(0)
 
