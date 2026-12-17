@@ -487,6 +487,242 @@ def merged_columns(scripts, work):
           {h: t['DIFF'][('Chicken Wings', 'Specialty')][h] for h in hdr if 'Rice' in h and not h.startswith('_')})
 
 
+def nothing_lost(scripts, work):
+    print('\nNothing typed on the side-price tabs is lost without a word (2026-11-18)')
+    d = os.path.join(work, 'lost')
+    os.makedirs(d)
+    os.chdir(d)
+    build(paper=True)
+    out = ce.part1(scripts, compare=True)
+    check('Part 1 runs', all(v[0] == 0 for v in out.values()), {k: v[1][-300:] for k, v in out.items() if v[0]})
+    t, where = fs_tables()
+    wb = load_workbook('report.xlsx')
+    ws = wb[FS]
+
+    def put(tb, dish, size, col, v):
+        rr, hdr = where[tb][(dish, size)]
+        ws.cell(rr, hdr[col]).value = v
+        return ws.cell(rr, hdr[col]).coordinate
+    typed = {
+        # FULL PRICE is the paper menu, for reference — the natural place to type by mistake
+        'full, difference dish': put('FULL', 'Chicken Wings', 'Specialty', 'French Fries', 12.0),   # Part 1: 1.60 → 1.80
+        'full + a real edit': put('FULL', 'Fried Fish', 'Specialty', 'Pork Fried Rice', 12.0),
+        'full plain, absolute': put('FULL', 'Fried Fish', 'Specialty', 'Plain', 9.0),              # Part 1: 8.25 → 8.50
+    }
+    put('ABS', 'Fried Fish', 'Specialty', 'Pork Fried Rice', 11.75)          # the right table: stands
+    put('DIFF', 'Chicken Fingers', 'Specialty', 'Pork Fried Rice', None)     # emptied (held 2.40)
+    untouched = ws.cell(where['FULL'][('Chicken Fingers', 'Specialty')][0],
+                        where['FULL'][('Chicken Fingers', 'Specialty')][1]['French Fries']).coordinate
+    _c, mrows = ce.mrv(wb['Modifier Rule'])
+    mrows = {(dd or '', v or '', mm or ''): r for (dd, v, mm), r in mrows.items()}
+    wb['Modifier Rule'].cell(mrows[('Fried Fish', 'Specialty', 'French Fries')], 2).value = None    # emptied: Part 1 said 11.25
+    wb['Modifier Rule'].cell(mrows[('Teriyaki Beef', 'Order', 'French Fries')], 1).value = 'FALSE'  # switched off by hand
+    # emptied on one tab, a price typed for the same rule on the other — both ways round
+    put('DIFF', 'Fried Shrimp', 'Specialty', 'French Fries', None)
+    wb['Modifier Rule'].cell(mrows[('Fried Shrimp', 'Specialty', 'French Fries')], 2).value = 1.95
+    wb['Modifier Rule'].cell(mrows[('Fried Shrimp', 'Specialty', 'Pork Fried Rice')], 2).value = None
+    put('DIFF', 'Fried Shrimp', 'Specialty', 'Pork Fried Rice', 2.95)
+    # FULL PRICE cells that are EMPTY (no rule for that side): untouched they must stay as they are;
+    # a 0 typed into one is something typed; a cell emptied by hand says nothing (apply does not report it)
+    full_cells = [(k, nm, wb[FS].cell(rr, ci)) for k, (rr, hdr) in sorted(where['FULL'].items())
+                  for nm, ci in hdr.items() if nm == 'Plain' or nm in ('French Fries', 'Pork Fried Rice', 'Plain Lo Mein')]
+    empty_full = [c.coordinate for _k, _nm, c in full_cells if c.value is None]
+    wb0 = load_workbook('report.xlsx')                       # as Part 1 made it — nothing typed yet
+    before = {c.coordinate: cf_kind(wb0, wb0[FS], c.coordinate, kind) for _k, _nm, c in full_cells}
+    zero_at = wb[FS].cell(where['FULL'][('Teriyaki Beef', 'Order')][0],
+                          where['FULL'][('Teriyaki Beef', 'Order')][1]['Plain Lo Mein'])
+    gone_at = wb[FS].cell(where['FULL'][('Teriyaki Beef', 'Order')][0],
+                          where['FULL'][('Teriyaki Beef', 'Order')][1]['Pork Fried Rice'])
+    was_zero, was_gone = zero_at.value, gone_at.value
+    zero_at.value, gone_at.value = 0, None
+    wb.save('edited.xlsx')
+    wbv = load_workbook('edited.xlsx')
+    seen = {k: cf_kind(wbv, wbv[FS], c, kind) for k, c in typed.items()}
+    check('a price typed into the FULL PRICE table turns red at once (not applied); an untouched cell does not',
+          all(v == 'INVALID' for v in seen.values()) and cf_kind(wbv, wbv[FS], untouched, kind) is None,
+          (seen, cf_kind(wbv, wbv[FS], untouched, kind)))
+    check('no FULL PRICE cell is red before anyone types — the empty ones too (a spreadsheet reads a reference '
+          'to an empty cell as 0); a 0 typed into an empty cell is red, a cell emptied by hand is not',
+          len(empty_full) >= 5 and all(v is None for v in before.values()) and was_zero is None and was_gone is not None
+          and cf_kind(wbv, wbv[FS], zero_at.coordinate, kind) == 'INVALID'
+          and cf_kind(wbv, wbv[FS], gone_at.coordinate, kind) is None,
+          ({c: v for c, v in before.items() if v}, len(empty_full), was_zero, was_gone,
+           cf_kind(wbv, wbv[FS], zero_at.coordinate, kind), cf_kind(wbv, wbv[FS], gone_at.coordinate, kind)))
+    p2 = ce.part2(scripts, with_rules=True)
+    chk = ce.run(scripts, 'part2_check.py', 'edited.xlsx', 'raw_b.xlsx', 'tsv')
+    f = final_rules()
+    mr = json.load(open('part2_summary.json'))['modifier_rule']
+    ign = {(i['dish'], i['modifier']): i for i in mr['ignored_input']}
+    check('Part 2 reports each FULL PRICE cell that was typed over, and holds its rule — Part 1\'s own change is '
+          'not written either (Chicken Wings fries stays 1.60, Fried Fish By Itself stays 8.25)',
+          p2['apply'][0] == 0 and f[('Chicken Wings', 'Specialty', 'French Fries')] == '$1.60'
+          and f[('Fried Fish', 'Specialty', 'By Itself')] == '$8.25'
+          and 'FULL PRICE table' in ign[('Chicken Wings', 'French Fries')]['why']
+          and 'FULL PRICE' in ign[('Chicken Wings', 'French Fries')]['tab']
+          and ('Fried Fish', 'By Itself') in ign,
+          (f[('Chicken Wings', 'Specialty', 'French Fries')], f[('Fried Fish', 'Specialty', 'By Itself')], sorted(ign)))
+    check('a price typed in the right table stands, whatever was typed in FULL PRICE for the same rule (11.75)',
+          f[('Fried Fish', 'Specialty', 'Pork Fried Rice')] == '$11.75' and ('Fried Fish', 'Pork Fried Rice') in ign,
+          f[('Fried Fish', 'Specialty', 'Pork Fried Rice')])
+    cl = {(c['dish'], c['modifier']): c for c in mr['cleared_cells'] if not c.get('changed_elsewhere')}
+    moved = {(c['dish'], c['modifier']): c for c in mr['cleared_cells'] if c.get('changed_elsewhere')}
+    check('emptied on one tab, a price typed for the same rule on the other (both ways round): the typed price is '
+          'written and the emptied cell\'s line says so — never "nothing changed for it"',
+          f[('Fried Shrimp', 'Specialty', 'French Fries')] == '$1.95'
+          and f[('Fried Shrimp', 'Specialty', 'Pork Fried Rice')] == '$2.95'
+          and {k: (c['live_now'], c['tab'].split(' row')[0]) for k, c in moved.items()}
+          == {('Fried Shrimp', 'French Fries'): ('$1.95', FS), ('Fried Shrimp', 'Pork Fried Rice'): ('$2.95', 'Modifier Rule')}
+          and p2['apply'][1].count('the price typed for this rule on the other tab was applied') == 2
+          and p2['rep'][1].count('the price typed for this rule on the other tab was applied') == 2
+          and p2['apply'][1].count('nothing changed for it') == len(cl),
+          (f[('Fried Shrimp', 'Specialty', 'French Fries')], f[('Fried Shrimp', 'Specialty', 'Pork Fried Rice')], moved))
+    check('an emptied cell on either tab changes nothing and is reported — the Modifier Rule one held Part 1\'s '
+          '11.25, which is not written',
+          set(cl) == {('Chicken Fingers', 'Pork Fried Rice'), ('Fried Fish', 'French Fries')}
+          and cl[('Fried Fish', 'French Fries')]['tab'] == 'Modifier Rule'
+          and f[('Fried Fish', 'Specialty', 'French Fries')] == '$10.95'
+          and f[('Chicken Fingers', 'Specialty', 'Pork Fried Rice')] == '$2.40',
+          (sorted(cl), f[('Fried Fish', 'Specialty', 'French Fries')]))
+    check('out_is_enabled changed on the Modifier Rule tab is reported (Part 2 never switches a rule)',
+          [(e['dish'], e['modifier'], e['tab'], e['live']) for e in mr['enabled_changes']]
+          == [('Teriyaki Beef', 'French Fries', 'FALSE', 'TRUE')], mr['enabled_changes'])
+    c = json.load(open('part2_summary.json')).get('check', {})
+    check('part2_check.py: every instruction applied or reported with its reason (exit 0)',
+          chk[0] == 0 and c.get('silent') == 0 and c.get('unasked') == 0 and c.get('not_applied_reported') == 5,
+          (chk[0], {k: v for k, v in c.items() if not isinstance(v, list)}, chk[1][-700:]))
+    had = 'check' in json.load(open('part2_summary.json'))
+    ce.run(scripts, 'modifier_rule_pricing.py', 'apply', 'edited.xlsx', 'final_raw.xlsx', '-o', 'final_raw.xlsx')
+    check('apply run again drops the part2_check.py verdict already on file (it was about the output before)',
+          had and 'check' not in json.load(open('part2_summary.json')), had)
+    pr = load_workbook('report.xlsx')['Price Rules']
+    ph = [x.value for x in pr[4]]
+    wc, mc, dc = ph.index('Where to change it'), ph.index('Modifier Item'), ph.index('Dish')
+    rows_ = [[x.value for x in row] for row in pr.iter_rows(min_row=5) if row[0].value]
+    link = next(row for row in pr.iter_rows(min_row=5) if row[dc].value == 'Chicken Wings'
+                and row[mc].value == 'French Fries')[wc]
+    check('the Price Rules tab says which rules are edited on the Modifier Rule tab (linked to the row)',
+          all(str(r[wc]).startswith('Modifier Rule tab · row') for r in rows_)
+          and link.hyperlink.location == f"'Modifier Rule'!B{mrows[('Chicken Wings', 'Specialty', 'French Fries')]}",
+          [r[wc] for r in rows_][:4])
+
+    # the Modifier Rule tab deleted: the tables are the only source — and a refused / emptied rule is held all the same
+    d3 = os.path.join(work, 'lost_no_mr')
+    os.makedirs(d3)
+    for f_ in ('raw.xlsx', 'report.xlsx', 'ocr.json'):
+        shutil.copy(f_, d3)
+    os.chdir(d3)
+    t3, where3 = fs_tables()
+    wb = load_workbook('report.xlsx')
+    del wb['Modifier Rule']
+
+    def put3(tb, dish, size, col, v):
+        rr, hdr = where3[tb][(dish, size)]
+        wb[FS].cell(rr, hdr[col]).value = v
+    put3('FULL', 'Chicken Wings', 'Specialty', 'French Fries', 12.0)     # typed into FULL PRICE (Part 1: 1.60 → 1.80)
+    put3('ABS', 'Fried Fish', 'Specialty', 'French Fries', None)         # emptied (Part 1: 10.95 → 11.25)
+    wb.save('edited.xlsx')
+    p3 = ce.part2(scripts, with_rules=True)
+    chk3 = ce.run(scripts, 'part2_check.py', 'edited.xlsx', 'raw_b.xlsx', 'tsv')
+    f3 = final_rules()
+    check('without the Modifier Rule tab: a price typed into FULL PRICE and an emptied cell still hold their rules '
+          "(1.60 and 10.95 stay — Part 1's 1.80 / 11.25 are not written), an untouched cell is applied (11.25); "
+          'part2_check.py agrees',
+          p3['apply'][0] == 0 and f3[('Chicken Wings', 'Specialty', 'French Fries')] == '$1.60'
+          and f3[('Fried Fish', 'Specialty', 'French Fries')] == '$10.95'
+          and f3[('Fried Fish', 'Specialty', 'Pork Fried Rice')] == '$11.25' and chk3[0] == 0,
+          (f3[('Chicken Wings', 'Specialty', 'French Fries')], f3[('Fried Fish', 'Specialty', 'French Fries')],
+           f3[('Fried Fish', 'Specialty', 'Pork Fried Rice')], chk3[0], chk3[1][-400:]))
+    os.chdir(d)
+
+    # a row deleted from the Modifier Rule tab; an enabled flag emptied there
+    d4 = os.path.join(work, 'lost_mr_row')
+    os.makedirs(d4)
+    for f_ in ('raw.xlsx', 'report.xlsx', 'ocr.json'):
+        shutil.copy(os.path.join(d3, f_), d4)
+    os.chdir(d4)
+    wb = load_workbook('report.xlsx')
+    _c4, mrows4 = ce.mrv(wb['Modifier Rule'])
+    mrows4 = {(dd or '', v or '', mm or ''): r for (dd, v, mm), r in mrows4.items()}
+    wb['Modifier Rule'].cell(mrows4[('Teriyaki Beef', 'Order', 'French Fries')], 1).value = None      # flag emptied
+    wb['Modifier Rule'].delete_rows(mrows4[('Chicken Wings', 'Specialty', 'French Fries')])          # Part 1: 1.60 → 1.80
+    wb.save('edited.xlsx')
+    p4 = ce.part2(scripts, with_rules=True)
+    chk4 = ce.run(scripts, 'part2_check.py', 'edited.xlsx', 'raw_b.xlsx', 'tsv')
+    f4 = final_rules()
+    mr4 = json.load(open('part2_summary.json'))['modifier_rule']
+    gone = [i for i in mr4['ignored_input'] if 'row was deleted from the Modifier Rule tab' in i['why']]
+    check("a row deleted from the Modifier Rule tab: Part 1's change the Fried Specialty tab still shows is held "
+          "(1.60 stays) and said; an emptied enabled flag is said too; part2_check.py agrees",
+          f4[('Chicken Wings', 'Specialty', 'French Fries')] == '$1.60'
+          and [(i['dish'], i['modifier']) for i in gone] == [('Chicken Wings', 'French Fries')]
+          and [(e['dish'], e['modifier'], e['tab']) for e in mr4['enabled_changes']]
+          == [('Teriyaki Beef', 'French Fries', '(emptied)')] and chk4[0] == 0,
+          (f4[('Chicken Wings', 'Specialty', 'French Fries')], gone, mr4['enabled_changes'], chk4[1][-400:]))
+    s4 = json.load(open('part2_summary.json'))           # nobody says why → the check stops it
+    s4['modifier_rule']['ignored_input'] = [i for i in s4['modifier_rule']['ignored_input']
+                                            if 'row was deleted' not in i['why']]
+    json.dump(s4, open('part2_summary.json', 'w'))
+    chk4b = ce.run(scripts, 'part2_check.py', 'edited.xlsx', 'raw_b.xlsx', 'tsv')
+    check("the check: the deleted row's Part 1 change with nothing on record → exit 1",
+          chk4b[0] == 1 and 'Chicken Wings [Specialty] French Fries' in chk4b[1], chk4b[1][-500:])
+    os.chdir(d)
+
+    # sides that share a column: a refused cell holds EVERY side in it
+    d2 = os.path.join(work, 'lost_shared')
+    os.makedirs(d2)
+    os.chdir(d2)
+    M = ['French Fries', 'Plain Fried Rice', 'Fried Rice', 'Pork Fried Rice']
+    dishes = [('Chicken Wings', 'Fried Specialties', {'Specialty': 7.99}),
+              ('Chicken Fingers', 'Fried Specialties', {'Specialty': 8.50}),
+              ('Teriyaki Beef', 'Fried Specialties', {'Order': 8.50}),
+              ('Egg Roll', 'Appetizers', {'Order': 1.75})]
+    rules = [('Fried Specialties', '', 'Specialty', S, '', None)]
+    for dish, var in (('Chicken Wings', 'Specialty'), ('Chicken Fingers', 'Specialty'), ('Teriyaki Beef', 'Order')):
+        rules += [('', dish, var, '', 'French Fries', 1.60), ('', dish, var, '', 'Plain Fried Rice', 2.40),
+                  ('', dish, var, '', 'Fried Rice', 2.40),
+                  ('', dish, var, '', 'Pork Fried Rice', 2.60 if dish == 'Teriyaki Beef' else 2.40)]
+    make_raw('raw.xlsx', 'R99942', 'Shared Hold Wok', ['Order', 'Specialty'], dishes,
+             {S: (1, ['By Itself'] + M, ['Fried Specialties'])}, {x: {'Order': 0.0} for x in ['By Itself'] + M}, rules)
+    cols = ['w. Plain Fried Rice', 'w. Fried Rice', 'w. Pork Fried Rice']
+    json.dump({'restaurant': {'name': 'Shared Hold Wok'}, 'sections': [
+        {'menu_section': 'Appetizers', 'price_columns': [], 'default_price': None,
+         'items': [{'name': 'Egg Roll', 'prices': {'Order': 1.95}}]},
+        {'menu_section': 'Fried Specialties', 'price_columns': ['Specialty'], 'default_price': None,
+         'side_pricing': {'columns': cols}, 'items': [
+             {'name': 'Chicken Wings', 'prices': {'Specialty': 7.99}, 'side_prices': dict(zip(cols, [10.79, 10.79, 10.99]))},
+             {'name': 'Chicken Fingers', 'prices': {'Specialty': 8.50},
+              'side_prices': dict(zip(cols, [11.30, 11.30, 11.50]))}]}]}, open('ocr.json', 'w'))
+    ce.part1(scripts, compare=True)
+    t, where = fs_tables()
+    shared = 'Plain Fried Rice / Fried Rice'
+    wb = load_workbook('report.xlsx')
+    rr, h = where['DIFF'][('Chicken Wings', 'Specialty')]
+    wb[FS].cell(rr, h[shared]).value = 'abc'                     # Part 1 said 2.80 for both sides
+    rr2, h2 = where['DIFF'][('Chicken Fingers', 'Specialty')]
+    was_cf = wb[FS].cell(rr2, h2['Pork Fried Rice']).value       # Part 1: 2.40 → 3.00
+    wb[FS].cell(rr2, h2['Pork Fried Rice']).value = None         # emptied on the Fried Specialty tab
+    wb.save('edited.xlsx')
+    p2 = ce.part2(scripts, with_rules=True)
+    chk = ce.run(scripts, 'part2_check.py', 'edited.xlsx', 'raw_b.xlsx', 'tsv')
+    f = final_rules()
+    mr2 = json.load(open('part2_summary.json'))['modifier_rule']
+    ign = {(i['dish'], i['modifier']) for i in mr2['ignored_input']}
+    check('a Fried Specialty cell that held Part 1\'s new price (3.00) and was emptied: the rule is held (2.40 '
+          'stays) although the Modifier Rule row still shows 3.00 — reported as emptied',
+          was_cf == 3 and f[('Chicken Fingers', 'Specialty', 'Pork Fried Rice')] == '$2.40'
+          and [(c['dish'], c['modifier']) for c in mr2['cleared_cells']] == [('Chicken Fingers', 'Pork Fried Rice')],
+          (was_cf, f[('Chicken Fingers', 'Specialty', 'Pork Fried Rice')], mr2['cleared_cells']))
+    check('a refused cell in a shared column holds every side in it (both stay 2.40 — Part 1\'s 2.80 is not '
+          'written), each reported; the untouched dish still gets Part 1\'s price',
+          t['DIFF'][('Chicken Wings', 'Specialty')][shared][::2] == (2.8, 'ADD8E6')
+          and f[('Chicken Wings', 'Specialty', 'Plain Fried Rice')] == '$2.40'
+          and f[('Chicken Wings', 'Specialty', 'Fried Rice')] == '$2.40'
+          and {('Chicken Wings', 'Plain Fried Rice'), ('Chicken Wings', 'Fried Rice')} <= ign
+          and f[('Chicken Fingers', 'Specialty', 'Fried Rice')] == '$2.80' and chk[0] == 0,
+          (f[('Chicken Wings', 'Specialty', 'Plain Fried Rice')], f[('Chicken Wings', 'Specialty', 'Fried Rice')],
+           sorted(ign), chk[1][-300:]))
+
+
 def no_side_columns(scripts, work):
     print('\nA dish priced per dish only on By Itself (its sides priced once, on the items): no table, no false DRIFT')
     d = os.path.join(work, 'noside')
@@ -532,7 +768,7 @@ def main():
     bundle = os.path.abspath(sys.argv[1])
     scripts = os.path.join(bundle, 'menu-change-payload', 'scripts')
     work = tempfile.mkdtemp(prefix='fs_checks_')
-    for fn in (scenario_a, scenario_b, twin, merged_columns, no_side_columns, shared_prices):
+    for fn in (scenario_a, scenario_b, twin, merged_columns, nothing_lost, no_side_columns, shared_prices):
         try:
             fn(scripts, work)
         except Exception as e:                         # a crash fails the check, never hides the rest

@@ -168,6 +168,14 @@ def _misplaced(new, base) -> bool:
             or abs(new) * MISPLACED_RATIO <= abs(base) + 1e-9)
 
 
+DATA_TAB = 'Modifier'            # the raw modifier data behind Modifier Summary (never read for a price)
+DATA_TAB_LABEL = 'Modifier tab'  # how an Intent row names it (action5 tells the two tabs apart by this)
+
+
+def _tab_label(c) -> str:
+    return DATA_TAB_LABEL if c.get('tab') == DATA_TAB else 'Modifier Summary'
+
+
 def _same(a, b) -> bool:
     """Report cell equals its baseline (numbers compared as numbers)."""
     pa, pb = _parse(a), _parse(b)
@@ -312,6 +320,40 @@ def main():
                      if _ni < len(r) and r[_ni] not in (None, '')}
     edits = defaultdict(lambda: defaultdict(list))   # mn → v → [(row, group, kind, num)]
     ignored = []        # not a valid price — never applied
+    cleared = []        # cells the specialist emptied — no instruction (G1), but reported
+
+    # ── Nothing typed on the raw 'Modifier' tab is lost without a word ──
+    # That tab is the system's data behind Modifier Summary (it is visible in a
+    # report without side-price tabs, and looks like a table to type in). Part 2
+    # reads modifier prices from Modifier Summary ONLY. A cell there that no
+    # longer holds what Part 1 wrote — the Summary's hidden baseline for the same
+    # item and size — was changed by hand: reported, never applied, never silent.
+    if ms_ref_cols:
+        _base = {}
+        _nm_i = ms_headers.index('_ref_key:name') if '_ref_key:name' in ms_headers else ms_n
+        for _r in ms_rows[1:]:
+            _nm = str(_r[_nm_i]).strip() if _nm_i < len(_r) and _r[_nm_i] not in (None, '') else ''
+            if _nm and _nm not in _base:
+                _base[_nm] = {v: (_r[rc] if rc < len(_r) else None) for v, rc in ms_ref_cols.items()}
+        for _rn, _row in enumerate(ws_mod.iter_rows(min_row=2, values_only=True), 2):
+            _nm = str(_row[2]).strip() if len(_row) > 2 and _row[2] else ''
+            if _nm not in _base:
+                continue
+            for v, ci in mod_var_cols.items():
+                if v not in _base[_nm]:
+                    continue
+                _val = _row[ci] if ci < len(_row) else None
+                if _same(_val, _base[_nm][v]):
+                    continue
+                _was = _base[_nm][v]
+                ignored.append({
+                    'tab': DATA_TAB, 'row': _rn, 'name': _nm, 'variant': v,
+                    'group': ' / '.join(str(x).strip() for x in _row[:2] if x not in (None, '')),
+                    'value': '(emptied)' if _val is None or str(_val).strip() == '' else str(_val),
+                    'why': f"changed on the '{DATA_TAB}' tab (it held "
+                           f"{'nothing' if _was is None or str(_was).strip() == '' else _was}) — Part 2 does not "
+                           f"read that tab: it is the system's data behind Modifier Summary. NOT applied — "
+                           f"type the price on the Modifier Summary tab"})
     for ri, ms_row in enumerate(ms_rows[1:], 2):
         mg = str(ms_row[ms_g]).strip() if ms_g < len(ms_row) and ms_row[ms_g] else ''
         mn = str(ms_row[ms_n]).strip() if ms_n < len(ms_row) and ms_row[ms_n] else ''
@@ -336,7 +378,19 @@ def main():
             if kind == 'price' and '%' in str(ws_ms.cell(row=ri, column=ci + 1).number_format or ''):
                 kind = 'invalid'                # typed as a percentage (Excel stores 10% as 0.1)
             if kind == 'blank':
-                continue                        # a cleared cell is no instruction (G1)
+                # a cleared cell is no instruction (G1) — but it is reported, so
+                # the specialist knows the price stayed (x removes a price)
+                if ref is not None and str(ref).strip() != '':
+                    cleared.append({'row': ri, 'name': mn, 'group': mg, 'variant': v, 'was': ref})
+                continue
+            if mn not in original_mod_prices:
+                # a row Part 1 did not make (renamed, or added by hand): there is
+                # no live item to write to — said, never dropped silently
+                ignored.append({'tab': 'Modifier Summary', 'row': ri, 'name': mn, 'group': mg,
+                                'variant': v, 'value': str(raw),
+                                'why': 'this modifier is not one the report listed (a renamed or added '
+                                       'row?) — not applied; write what you need in Notes → Wonka'})
+                continue
             if kind == 'invalid' or (kind == 'price' and abs(num) <= 0.001
                                      and _parse(original.get(v)) is None):
                 ignored.append({'tab': 'Modifier Summary', 'row': ri, 'name': mn, 'group': mg,
@@ -452,9 +506,13 @@ def main():
                       '; '.join(f"row {x['row']} ({x['group']}): {x['value']}" for x in c['rows'])])
     for c in ignored:
         ws_in.append(['ignored', c['name'], c['variant'], c['value'],
-                      f"Modifier Summary row {c['row']} ({c['group']}): {c['why']}"])
+                      f"{_tab_label(c)} row {c['row']} ({c['group']}): {c['why']}"])
     for c in x_empty:
         ws_in.append(['x_empty', c['name'], c['variant'], '', c['where']])
+    for c in cleared:
+        ws_in.append(['cleared', c['name'], c['variant'], c['was'],
+                      f"Modifier Summary row {c['row']} ({c['group']}): the cell was emptied — an emptied "
+                      f"cell is not an instruction (type x to remove a price)"])
 
     # ── Resolve any Excel formulas in price tab variant columns ───
     # Specialists may use formulas (e.g. =concat("$",G23*5) for Party Tray).
@@ -557,8 +615,13 @@ def main():
     if ignored:
         print(f"\n  ⚠ Not a valid price — ignored (never applied): {len(ignored)}")
         for c in ignored:
-            print(f"    Modifier Summary row {c['row']} {c['name']} [{c['variant']}]: "
+            print(f"    {_tab_label(c)} row {c['row']} {c['name']} [{c['variant']}]: "
                   f"{c['value']!r} — {c['why']}")
+    if cleared:
+        print(f"\n  ⚠ Emptied cells — an emptied cell is not an instruction (to remove a price type x): "
+              f"{len(cleared)}")
+        for c in cleared:
+            print(f"    Modifier Summary row {c['row']} {c['name']} [{c['variant']}]: held {c['was']}")
 
     if mod_diffs:
         print(f"\n  Modifier changes:")

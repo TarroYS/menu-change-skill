@@ -276,6 +276,8 @@ def edit_r99906():
     setm('Add Ons', 'Extra Meat', 'Large', 3.5)                      # … across two rows
     setm('Extras', 'Extra Shrimp', 'Small', 3.10)                    # conflict
     setm('Add Ons', 'Extra Shrimp', 'Small', 3.25)
+    setm('Extras', 'Extra Shrimp', 'Large', None)                    # emptied on one row …
+    setm('Add Ons', 'Extra Shrimp', 'Large', 4.5)                    # … a price typed on the other
     setm('Extras', 'Extra Sauce', 'Large', 0.75)                     # new, empty cell
     setm('Extras', 'Extra Sauce', 'Small', 'abc')
     setm('Select Side', 'White Rice', 'Order', 'x')
@@ -391,6 +393,12 @@ def check_r99906(scripts):
           mods['Extra Shrimp'][0]['Small'] == '$3.00'
           and any(c['name'] == 'Extra Shrimp' for c in a5.get('duplicates', {}).get('conflicts', [])),
           mods['Extra Shrimp'][0])
+    cl = [c for c in a5.get('cleared_cells', {}).get('cells', []) if c.get('name') == 'Extra Shrimp']
+    check('a modifier under two groups, emptied on one row and a price typed on the other: the typed price is '
+          'written (Extra Shrimp Large $4.50) and the emptied cell\'s line says so — never "nothing changed"',
+          mods['Extra Shrimp'][0]['Large'] == '$4.50' and len(cl) == 1 and cl[0].get('changed_by_other_row') is True
+          and cl[0].get('live_now') == '$4.50' and 'was applied: live is now $4.50' in p2['a5'][1]
+          and 'was applied: live is now $4.50' in p2['rep'][1], (mods['Extra Shrimp'][0], cl))
     es = mods['Extra Sauce']
     check('a new price in an empty cell reaches the item the report shows, never its unpriced twin '
           '(Extra Sauce Large $0.75; twin stays empty)',

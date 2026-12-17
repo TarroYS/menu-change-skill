@@ -192,7 +192,7 @@ PROP_TAB = 'Propagation Detail'
 # content lives inside the Fried Specialty tab. 'Modifier' is hidden
 # (read-forward baseline only) so it sorts to the end.
 CANON_ORDER = ['Summary', 'Dish Item', 'Questionnaire', 'Price Inference',
-               'Modifier Summary', MRV_TAB, 'Fried Specialty', 'Dish Code',
+               'Modifier Summary', MRV_TAB, 'Fried Specialty', 'Dish Code', 'Price Rules',
                'Modifier']
 
 
@@ -1398,13 +1398,15 @@ def _render_mrv_tab(ws, A, img_path=None):
     ordered = []
     for dish, rows in sorted(A['mr_dish_rows'].items()):
         # a dish priced per size lists its sizes in order (5, 7, 10 … Pieces)
-        for _, row in sorted(rows, key=lambda x: _variant_sort_key(
+        for raw_ri, row in sorted(rows, key=lambda x: _variant_sort_key(
                 str(x[1][VARIANT_COL]).strip() if len(x[1]) > VARIANT_COL and x[1][VARIANT_COL] else '')):
-            ordered.append((dish, row))
+            ordered.append((dish, row, raw_ri))
     A['mrv_rows'] = {}          # (dish_item, variant, modifier_item) -> tab row
+    A['mrv_raw_rows'] = {}      # raw modifier_rule sheet row -> tab row (for the Price Rules tab)
     di_cells = _dish_item_cells(getattr(ws, 'parent', None))
     row_info = []               # (tab row, dish_item, variant, dish_group, (dish, variant))
-    for dish, row in ordered:
+    for dish, row, raw_ri in ordered:
+        A['mrv_raw_rows'][raw_ri] = r
         enabled = str(row[ENABLED_COL]).strip() if len(row) > ENABLED_COL and row[ENABLED_COL] is not None else ''
         dgroup = str(row[DGROUP_COL]).strip() if len(row) > DGROUP_COL and row[DGROUP_COL] else ''
         dish_item = str(row[DISH_COL]).strip() if len(row) > DISH_COL and row[DISH_COL] else ''
@@ -1553,6 +1555,37 @@ def _render_mrv_tab(ws, A, img_path=None):
     # regeneration of this tab. Resolve default crop when none is passed.
     _embed_pricing_image(ws, img_path or _default_crop_path())
     return counts
+
+
+RULES_TAB = 'Price Rules'                           # action3's reference list of every priced rule
+
+
+def _mark_price_rules(wb, A):
+    """The report's Price Rules tab (action3) lists every priced rule row for
+    reference. A rule that is on the Modifier Rule tab is edited THERE: say so
+    on its Price Rules row (column 'Where to change it', linked). Idempotent."""
+    if RULES_TAB not in wb.sheetnames or MRV_TAB not in wb.sheetnames:
+        return 0
+    ws = wb[RULES_TAB]
+    hdr_row = next((r for r in range(1, min(ws.max_row, 12) + 1)
+                    if any(str(c.value or '').strip() == '_ref_key' for c in ws[r])), None)
+    if hdr_row is None:
+        return 0
+    hdr = {str(c.value).strip(): c.column for c in ws[hdr_row] if c.value is not None}
+    kc, wc = hdr.get('_ref_key'), hdr.get('Where to change it')
+    if not kc or not wc:
+        return 0
+    n = 0
+    for r in range(hdr_row + 1, ws.max_row + 1):
+        key = str(ws.cell(row=r, column=kc).value or '')
+        kind, _, raw_row = key.partition('|')
+        tab_row = A.get('mrv_raw_rows', {}).get(int(raw_row)) if kind == 'modifier rule' and raw_row.isdigit() else None
+        if tab_row:
+            c = ws.cell(row=r, column=wc, value=f'{MRV_TAB} tab · row {tab_row} · column B')
+            c.hyperlink = Hyperlink(ref=c.coordinate, location=f"'{MRV_TAB}'!B{tab_row}")
+            c.font = Font(bold=True, color='C00000')
+            n += 1
+    return n
 
 
 PABS_RULES = 'P-ABS — price on modifier rules'      # action3's Category for these rows
@@ -1768,6 +1801,7 @@ FS_NOTES_TITLE = 'NOTES → WONKA'
 FS_NOTES_COL = 'Notes → Wonka'
 FS_NOTE_ROWS = 8
 FS_PLAIN = 'Plain'
+FS_FULL_REF = '_full:'          # hidden baseline of a FULL PRICE cell (reference table — never read as a price)
 FS_NO_RULE = 'no rule'          # hidden baseline: the dish has no rule for this side (nothing to write)
 FS_NO_PRICE = 'no price'        # the rule has no price (a gate) — never written (G1)
 FS_SEVERAL = 'several rules'    # several live rules share the key — edit them in wsheet
@@ -1939,13 +1973,28 @@ def _render_fs_tab(ws, A, drift=False):
 
     # ── 1. FULL PRICE — the paper menu ──
     ws.cell(row=r, column=1, value=f'{FS_FULL_TITLE} (grey = not printed: today\'s price) — for '
-                                   f'reference, not read by Part 2').font = Font(bold=True, size=12)
+                                   f'reference, not read by Part 2: DO NOT TYPE HERE (a changed cell turns red)'
+            ).font = Font(bold=True, size=12)
     r += 1
     header(r, FS_PLAIN, 'Priced as')
+    # hidden: each row's key and what each cell held. A price typed into this
+    # table is NOT read by Part 2 (the tables below are) — it turns red at once
+    # and apply reports it, so it can never be lost without a word.
+    ws.cell(row=r, column=C_KEY, value='_ref_key').font = hidden_font
+    ws.cell(row=r, column=C_ANCHOR, value='_ref_anchor').font = hidden_font
+    for nm in names:
+        ws.cell(row=r, column=C_REF[nm], value=f'{FS_FULL_REF}{nm}').font = hidden_font
+    _shared = {lab: ms for lab, ms in members.items() if len(ms) > 1}
+    if _shared:
+        ws.cell(row=r, column=C_MODS, value='_mods:' + json.dumps(_shared)).font = hidden_font
     r += 1
+    full_first = r
     for x in rows:
         key = x['key']
         ident(r, x)
+        ws.cell(row=r, column=C_KEY, value=f'{key[0]}|{key[1]}').font = hidden_font
+        if x['model'] == MODEL_ABSOLUTE and x['anchor']:
+            ws.cell(row=r, column=C_ANCHOR, value=x['anchor']).font = hidden_font
         printed_plain = A['sys_plain'].get(key)
         tp = today_plain(x)
         c = ws.cell(row=r, column=C_PLAIN, value=round(printed_plain if printed_plain is not None else tp, 2)
@@ -1971,7 +2020,33 @@ def _render_fs_tab(ws, A, drift=False):
                 c.font = TODAY_FONT
             c.number_format = '0.00'
         ws.cell(row=r, column=C_NOTES, value='absolute' if x['model'] == MODEL_ABSOLUTE else 'difference')
+        for nm, ci in [(FS_PLAIN, C_PLAIN)] + list(item_col.items()):
+            shown = ws.cell(row=r, column=ci).value
+            if shown is not None:
+                h = ws.cell(row=r, column=C_REF[nm], value=shown)
+                h.font, h.number_format = hidden_font, '0.00'
         r += 1
+    full_last = r - 1
+    if full_last >= full_first:
+        _kl, _dl, _sl = get_column_letter(C_KEY), get_column_letter(C_DISH), get_column_letter(C_SIZE)
+        for rr in range(full_first, full_last + 1):
+            for nm in names:                    # looked up by the row's own key: right after a sort too
+                sl = get_column_letter(C_REF[nm])
+                # a cell that was EMPTY at Part 1 has an empty baseline: "" here, never the 0 a
+                # spreadsheet makes of a reference to an empty cell (Excel) — or every empty cell
+                # of this table would turn red untouched
+                ix = (f'INDEX(${sl}${full_first}:${sl}${full_last},MATCH(${_dl}{rr}&"|"&${_sl}{rr},'
+                      f'${_kl}${full_first}:${_kl}${full_last},0))')
+                ws.cell(row=rr, column=C_CFREF[nm], value=f'=IFERROR(IF({ix}="","",{ix}),"")').font = hidden_font
+        for nm in names:
+            col = get_column_letter(C_PLAIN if nm == FS_PLAIN else item_col[nm])
+            c_, ref_ = f'${col}{full_first}', f'${get_column_letter(C_CFREF[nm])}{full_first}'
+            # red = what apply reports (_read_fs): the cell holds something, and it is not what
+            # Part 1 wrote there. An empty cell is never red (apply says nothing about it either).
+            ws.conditional_formatting.add(f'{col}{full_first}:{col}{full_last}', FormulaRule(formula=[
+                f'AND(TRIM({c_}&"")<>"",IF(ISNUMBER({ref_}),'
+                f'IFERROR(ROUND(VALUE(SUBSTITUTE({c_}&"","$","")),2)<>ROUND({ref_},2),TRUE),'
+                f'TRIM({c_}&"")<>TRIM({ref_}&"")))'], fill=INVALID_FILL, font=INVALID_FONT, stopIfTrue=True))
     r += 1
 
     # ── 2. / 3. the editable tables ──
@@ -2115,12 +2190,12 @@ def _report_work(report_path):
     except Exception:
         mr = None
     if mr:
-        n = sum(1 for _k, _p, kd in mr[0] if kd == 'edit') + len(mr[2])
+        n = sum(1 for _k, _p, kd in mr[0] if kd == 'edit') + len(mr[2]) + len(_read_mrv.cleared)
         if n:
             found.append(f'{n} edited cell(s) on the Modifier Rule tab')
     fs = _read_fs(report_path)
     if fs:
-        n = sum(1 for _k, _p, kd in fs[0] if kd == 'edit') + len(fs[1])
+        n = sum(1 for _k, _p, kd in fs[0] if kd == 'edit') + len(fs[1]) + len(_read_fs.cleared)
         if n:
             found.append(f'{n} edited cell(s) on the Fried Specialty tab')
     wb = load_workbook(report_path, read_only=True)
@@ -2346,6 +2421,7 @@ def cmd_compare(args):
         ws_mrv = wb.create_sheet(MRV_TAB)
         counts = _render_mrv_tab(ws_mrv, A, img_path=img_path)
         _point_pabs_rows(wb, A)     # P-ABS rows: the exact By Itself row to edit
+        _mark_price_rules(wb, A)    # Price Rules tab: which rules are edited on this tab
         # Remove any legacy separate Delta Analysis / Propagation Detail tabs;
         # their content now lives inside the Fried Specialty tab.
         for t in (DELTA_TAB, PROP_TAB):
@@ -2447,6 +2523,7 @@ def _read_mrv(report_path):
     tab may be reordered without breaking Part 2. Backward-compatible: if the
     legacy 3-row 'id' header is present instead, fall back to the raw fixed
     offsets."""
+    _read_mrv.cleared, _read_mrv.flags = [], {}     # side results of the last read (apply reports them)
     wb = load_workbook(report_path)          # styles: the Price fill says what compare changed
     if MRV_TAB not in wb.sheetnames:
         wb.close()
@@ -2509,7 +2586,10 @@ def _read_mrv(report_path):
         return _cellstr(r[ci]) if ci is not None and len(r) > ci else ''
 
     entries = []
+    cleared = []                  # [(key, the price it held)] — Price cells the specialist emptied
+    flags = {}                    # key → out_is_enabled as the tab shows it
     if hdr_idx is not None:
+        ei = _find(labels, 'out_is_enabled', 'enabled')
         # hidden columns by their header label; a tab made before the labels:
         # the fixed positions compare used
         hl = {_cellstr(c): ci for ci, c in enumerate(rows[hdr_idx]) if _cellstr(c)}
@@ -2533,7 +2613,15 @@ def _read_mrv(report_path):
                 continue
             kind, price, typed = _price_of(ri, pi)
             key = (grp, dish, variant, mod) if gi is not None else (dish, variant, mod)
+            if ei is not None:
+                flags.setdefault(key, _get(r, ei))      # '' = emptied (apply says so when the live rule has one)
             if kind == 'blank':
+                # an emptied Price cell is no instruction (G1) — reported when the
+                # row had a price at Part 1, so the specialist knows it stayed
+                hid0 = by_key.get('|'.join((grp, dish, variant, mod)), r) if by_key is not None else r
+                held = _parse(hid0[bi]) if has_baseline and len(hid0) > bi else None
+                if held is not None:
+                    cleared.append((key, held))
                 continue
             if kind == 'price' and ri < len(pct) and pi < len(pct[ri]) and pct[ri][pi]:
                 kind = 'invalid'             # typed as a percentage (Excel stores 10% as 0.1)
@@ -2573,6 +2661,7 @@ def _read_mrv(report_path):
                 instr = ('part1' if fill in (BLUE_FILL.fgColor.rgb[-6:].upper(), PINK_FILL.fgColor.rgb[-6:].upper())
                          else '')
             entries.append((key, price, instr))
+        _read_mrv.cleared, _read_mrv.flags = cleared, flags
         return entries, gi is not None, ignored
 
     # Fallback: legacy 3-row modifier_rule header (row whose col A == 'id').
@@ -2608,6 +2697,7 @@ def _read_fs(report_path, has_group=True):
     baseline), 'part1' (compare's change, untouched) or '' (untouched);
     ignored [(key, typed, why, where)] — or None when the tab has no such tables.
     Rows are matched to their hidden data by key (a sorted table is safe)."""
+    _read_fs.cleared = []         # side result of the last read: emptied cells (apply reports them)
     wb = load_workbook(report_path)
     if FS_TAB not in wb.sheetnames:
         wb.close()
@@ -2624,9 +2714,74 @@ def _read_fs(report_path, has_group=True):
     if not starts:
         return None
     entries, ignored = [], []
+    cleared = _read_fs.cleared
 
     def key_of(dish, size, mod):
         return ('', dish, size, mod) if has_group else (dish, size, mod)
+
+    def _table_rows(hi):
+        """Data rows of the table whose header is row hi (to the next section;
+        a blank row inside a table is skipped)."""
+        out = []
+        for ri in range(hi + 1, len(rows)):
+            r = rows[ri]
+            if r and isinstance(r[0], str) and r[0].strip().startswith(FS_HEADINGS):
+                break
+            if r and any(v not in (None, '') for v in r):
+                out.append(ri)
+        return out
+
+    # FULL PRICE is the paper menu, for reference: Part 2 never reads a price
+    # there. A cell that no longer holds what Part 1 wrote (hidden _full:
+    # baselines, tabs made since 2026-11-18) was typed over — reported, and its
+    # rule(s) held like any refused cell: Part 1's own change is not written
+    # either, the specialist meant something else.
+    for ti in [i for i, r in enumerate(rows) if r and isinstance(r[0], str)
+               and str(r[0]).strip().startswith(FS_FULL_TITLE)]:
+        hi = ti + 1
+        if hi >= len(rows):
+            continue
+        hdr = [str(c).strip() if c is not None else '' for c in rows[hi]]
+        col = {}
+        for j, h in enumerate(hdr):
+            if h:
+                col.setdefault(h, j)
+        fulls = {h[len(FS_FULL_REF):]: j for h, j in col.items() if h.startswith(FS_FULL_REF)}
+        if 'Dish' not in col or '_ref_key' not in col or not fulls:
+            continue
+        shared = next((json.loads(h[len('_mods:'):]) for h in col if h.startswith('_mods:')), {})
+        data = _table_rows(hi)
+        by_key = {str(rows[ri][col['_ref_key']]): rows[ri] for ri in data
+                  if col['_ref_key'] < len(rows[ri]) and rows[ri][col['_ref_key']] not in (None, '')}
+        for ri in data:
+            r = rows[ri]
+            dish = str(r[col['Dish']] or '').strip()
+            size = str(r[col['Size']] or '').strip() if 'Size' in col and r[col['Size']] is not None else ''
+            hid = by_key.get(f'{dish}|{size}')
+            if not dish or hid is None:
+                continue
+            anchor = str(hid[col['_ref_anchor']] or '').strip() if '_ref_anchor' in col else ''
+            for nm, hj in fulls.items():
+                vis = col.get(FS_PLAIN) if nm == FS_PLAIN else col.get(nm)
+                if vis is None or vis >= len(r):
+                    continue
+                v = r[vis]
+                if isinstance(v, str) and v.startswith('='):
+                    v = cached[ri][vis] if ri < len(cached) and vis < len(cached[ri]) else v
+                if v in (None, '') or (isinstance(v, str) and not v.strip()):
+                    continue
+                ref = hid[hj] if hj < len(hid) else None
+                pv, pr = _parse(v), _parse(ref)
+                if (pv is not None and pr is not None and abs(pv - pr) < 0.005) or \
+                        str(v).strip() == str(ref if ref is not None else '').strip():
+                    continue
+                mods = ([anchor] if nm == FS_PLAIN else (shared.get(nm) or [nm]))
+                for m in mods:
+                    ignored.append((key_of(dish, size, m or FS_PLAIN), v,
+                                    'typed in the FULL PRICE table, which Part 2 does not read (it is the '
+                                    'paper menu, for reference) — type the new price in the PRICE DIFFERENCE '
+                                    '(side price minus Plain) or ABSOLUTE PRICE table below',
+                                    f'Fried Specialty row {ri + 1} (FULL PRICE)'))
 
     for ti, absolute in starts:
         hi = ti + 1
@@ -2677,39 +2832,52 @@ def _read_fs(report_path, has_group=True):
                                         'dish is its Dish Item price — change it on the Dish Item tab', where))
                     continue
                 mod = anchor if nm == FS_PLAIN else nm
+                # the rule(s) this cell stands for: a shared column (sides at the
+                # same price) is every side in it — a refused cell there holds
+                # each of those rules, like a refused cell of a single side
+                targets = [mod] if nm == FS_PLAIN else (shared.get(nm) or [mod])
+
+                def refuse(typed_, why_):
+                    for m_ in targets:
+                        ignored.append((key_of(dish, size, m_), typed_, why_, where))
                 if isinstance(v, str) and v.startswith('='):
                     cv = cached[ri][vis] if ri < len(cached) and vis < len(cached[ri]) else None
                     if cv is None:
-                        ignored.append((key_of(dish, size, mod), v, 'a formula with no saved result — open and '
-                                        'save the report in Excel / Google Sheets, or type the number', where))
+                        refuse(v, 'a formula with no saved result — open and '
+                                  'save the report in Excel / Google Sheets, or type the number')
                         continue
                     v = cv
                 kind, price = _rule_entry(v)
                 if kind == 'blank':
+                    # an emptied cell is no instruction — reported when it held a price
+                    if _parse(ref) is not None and not (isinstance(ref, str) and ref.strip() in FS_MARKERS):
+                        for m in (shared.get(nm) or [mod]) if nm != FS_PLAIN else [mod]:
+                            cleared.append((key_of(dish, size, m), _parse(ref), where))
                     continue
                 if isinstance(ref, str) and ref.strip() in FS_MARKERS:
-                    ignored.append((key_of(dish, size, mod or nm), v, {
-                        FS_NO_RULE: f'{dish} [{size or "every size"}] has no rule for {mod or nm} — nothing to '
-                                    f'write it to (ask Wonka in Notes → Wonka to add one)',
-                        FS_NO_PRICE: 'this rule has no price in the live menu (a disabled / gate rule) — a price '
-                                     'is never written into it (G1)',
-                        FS_SEVERAL: 'several live rules match this dish, size and side — edit them in wsheet',
-                    }[ref.strip()], where))
+                    for m_ in ([mod or nm] if nm == FS_PLAIN else (shared.get(nm) or [mod or nm])):
+                        ignored.append((key_of(dish, size, m_), v, {
+                            FS_NO_RULE: f'{dish} [{size or "every size"}] has no rule for {m_} — nothing to '
+                                        f'write it to (ask Wonka in Notes → Wonka to add one)',
+                            FS_NO_PRICE: 'this rule has no price in the live menu (a disabled / gate rule) — a price '
+                                         'is never written into it (G1)',
+                            FS_SEVERAL: 'several live rules match this dish, size and side — edit them in wsheet',
+                        }[ref.strip()], where))
                     continue
                 if kind == 'price' and ri < len(pct) and vis < len(pct[ri]) and pct[ri][vis]:
                     kind = 'invalid'
                 if kind != 'price':
-                    ignored.append((key_of(dish, size, mod), v, 'x is not used on the Fried Specialty tab — type the '
-                                    'price, or ask Wonka to disable the rule' if kind == 'x' else
-                                    'not a valid price (letters, comma, %, 1000 or more)', where))
+                    refuse(v, 'x is not used on the Fried Specialty tab — type the '
+                              'price, or ask Wonka to disable the rule' if kind == 'x' else
+                              'not a valid price (letters, comma, %, 1000 or more)')
                     continue
                 base, was = _parse(ref), _parse(live)
                 ref_ = was if was is not None else base
                 if (ref_ is not None and (base is None or abs(price - base) > 0.001 or abs(base - ref_) > 0.001)
                         and _misplaced(price, ref_)):
-                    ignored.append((key_of(dish, size, mod), v, f'looks like a misplaced decimal point '
-                                    f'({_fmt(price)} vs the live {_fmt(ref_)} — {MISPLACED_RATIO}× or a fifth) — not '
-                                    f'applied; type the right price, or confirm in Notes → Wonka', where))
+                    refuse(v, f'looks like a misplaced decimal point '
+                              f'({_fmt(price)} vs the live {_fmt(ref_)} — {MISPLACED_RATIO}× or a fifth) — not '
+                              f'applied; type the right price, or confirm in Notes → Wonka')
                     continue
                 if base is None or abs(price - base) > 0.001:
                     kind_ = 'edit'
@@ -2736,6 +2904,10 @@ def cmd_apply(args):
     print(f"Price Comparison Report: {args.report}")
     print(f"Raw Gsheet: {args.raw_gsheet}")
     read = _read_mrv(args.report)
+    # (key, held price, where) — Price cells the specialist emptied; and each
+    # row's out_is_enabled as the tab shows it
+    cleared = [(k, held, MRV_TAB) for k, held in _read_mrv.cleared]
+    mr_flags = dict(_read_mrv.flags)
     # Re-detect model + G11 on the raw being patched (defense in depth before
     # writing). Run this on action5's output: the fresh fetch still holds the
     # old dish_item prices, so a price just written onto an ABSOLUTE $0 dish
@@ -2780,6 +2952,8 @@ def cmd_apply(args):
         read = ([], True, [])
     entries, has_group, ignored = read
     ignored = [(k, t, w, MRV_TAB) for k, t, w in ignored]
+    # every rule the Modifier Rule tab has a row for (priced, emptied or refused)
+    mr_keys = {k for k, _p, _kd in entries} | {k for k, _h, _w in cleared} | {k for k, *_x in ignored}
     # The Fried Specialty tab's price tables hold the same dish-level rules as a
     # grid (maintainer, 2026-10-16): a cell the specialist changed there counts
     # like the same rule's row here. The specialist's edit beats an untouched
@@ -2789,6 +2963,7 @@ def cmd_apply(args):
     fs_read = _read_fs(args.report, has_group)
     if fs_read:
         fs_entries, fs_ignored = fs_read
+        cleared += [(k, held, where) for k, held, where in _read_fs.cleared]
         ignored += [(k, t, w, where) for k, t, w, where in fs_ignored]
         at = defaultdict(list)
         for i, (k, _p, _kd) in enumerate(entries):
@@ -2801,14 +2976,28 @@ def cmd_apply(args):
             for j in at.get(k, []):
                 if entries[j][2] != 'edit':
                     drop.add(j)
+        # an emptied cell holds its rule the same way (reported as emptied)
+        for k, _h, _where in _read_fs.cleared:
+            for j in at.get(k, []):
+                if entries[j][2] != 'edit':
+                    drop.add(j)
+        # refused or emptied on this tab (a price typed into FULL PRICE, an emptied cell …)
+        fs_refused = {k for k, _t, _w, _where in fs_ignored} | {k for k, _h, _where in _read_fs.cleared}
         for k, p, kd in fs_entries:
             idx = at.get(k, [])
             if not idx:
                 # its Modifier Rule cell was left blank / not a price: only an edit
                 # made here counts — an untouched Part 1 value never sneaks back in
-                # (no Modifier Rule tab at all: the tables are the only source)
-                if kd == 'edit' or not mr_present:
+                # (no Modifier Rule tab at all: the tables are the only source — but
+                # a rule refused or emptied on this tab is held then too, like above)
+                if kd == 'edit' or (not mr_present and k not in fs_refused):
                     entries.append((k, p, kd))
+                elif mr_present and kd and k not in mr_keys and k not in fs_refused:
+                    # the rule's row is gone from the Modifier Rule tab (deleted by hand):
+                    # Part 1's change the Fried Specialty tab still shows is held — said so
+                    ignored.append((k, p, "its row was deleted from the Modifier Rule tab — Part 1's change "
+                                          "shown here is NOT applied (ask the specialist; restore the row, or "
+                                          "write the price in Notes → Wonka)", FS_TAB))
                 continue
             if len(idx) > 1:
                 if kd == 'edit':                   # several tab rows share the key — the edit cannot be placed
@@ -2822,6 +3011,7 @@ def cmd_apply(args):
                 drop.add(j)
             elif kd == 'edit' and mkd != 'edit':
                 entries[j] = (k, p, 'edit')
+                drop.discard(j)     # a price typed in the right table stands (whatever else was refused)
         entries = [e for i, e in enumerate(entries) if i not in drop]
     print(f"Approved out_unit_price rows: {len(entries)}")
     for k, typed, why, where in ignored:
@@ -2858,7 +3048,23 @@ def cmd_apply(args):
         live[key_of(_cv(row, DGROUP_COL), _cv(row, DISH_COL), _cv(row, VARIANT_COL),
                     _cv(row, MOD_COL))].append(row)
 
+    # out_is_enabled: Part 2 never switches a rule on or off. A row whose flag
+    # on the tab differs from the live rule (the specialist changed it, or it
+    # changed in wsheet since Part 1) is reported — never silently ignored.
+    flag_diffs = []
+    for key, shown in mr_flags.items():
+        rows_ = live.get(key, [])
+        if len(rows_) != 1 or len(rows_[0]) <= ENABLED_COL:
+            continue
+        lv = rows_[0][ENABLED_COL].value
+        lv = '' if lv is None else str(lv).strip()
+        sh = '' if shown is None else str(shown).strip()
+        if lv and lv.upper() != sh.upper():
+            # changed — or emptied — on the tab: Part 2 never switches a rule; said so
+            flag_diffs.append((key, sh or '(emptied)', lv))
+
     writes = []       # (price_cell, new_price)
+    written_at = {}   # key → new price (an emptied cell's line says so when its rule was changed from elsewhere)
     not_reverted = [] # untouched rows whose live price changed since Part 1
     held = []         # (key, old, new, why) — not applied by a guard
     no_live_price = []  # edited rows whose live rule has no price (never written, G1)
@@ -2902,6 +3108,7 @@ def cmd_apply(args):
                              f"be free"))
                 continue
             writes.append((cells[0], new_price))
+            written_at[key] = new_price
             continue
         # The tab key matches several live rows (they differ only in columns
         # the tab does not show, e.g. modifier_group / premod_item). Unchanged
@@ -2967,6 +3174,9 @@ def cmd_apply(args):
             return {'dish_group': k[0], 'dish': k[1], 'variant': k[2], 'modifier': k[3]}
         return {'dish': k[0], 'variant': k[1], 'modifier': k[2]}
 
+    # this apply changes the output: a part2_check.py verdict already on file is about the
+    # state before it — dropped, the check has to run again (after to-tsv)
+    _existing.pop('check', None)
     _existing['modifier_rule'] = {
         'pricing_model': _model,
         'approved_triples': len(entries),
@@ -2982,6 +3192,13 @@ def cmd_apply(args):
                           for k, mp, fp in tab_conflicts],
         'held': [dict(_as_dict(k), old=_fmt(o), new=_fmt(n), why=w) for k, o, n, w in held],
         'no_live_price': [_as_dict(k) for k in no_live_price],
+        # an emptied cell whose rule was changed all the same — by a price typed
+        # for it on the other tab — says so (never "nothing changed" then)
+        'cleared_cells': [dict(_as_dict(k), was=_fmt(h), tab=str(w),
+                               **({'changed_elsewhere': True, 'live_now': _fmt(written_at[k])}
+                                  if k in written_at else {}))
+                          for k, h, w in cleared],
+        'enabled_changes': [dict(_as_dict(k), tab=t, live=lv) for k, t, lv in flag_diffs],
         'drift': {
             'total': len(drift),
             'triples': [_as_dict(k) for k in drift],
@@ -3011,6 +3228,16 @@ def cmd_apply(args):
               f"/ gate rule); a price is never written into it (G1)")
     if ignored:
         print(f"  Not a price — ignored: {len(ignored)}")
+    for k, h, w in cleared:
+        if k in written_at:
+            print(f"  !! EMPTIED CELL ({w}): {_key_label(k)} held {_fmt(h)} — the price typed for this rule "
+                  f"on the other tab was applied: now {_fmt(written_at[k])}")
+        else:
+            print(f"  !! EMPTIED CELL ({w}): {_key_label(k)} held {_fmt(h)} — nothing changed for it (a rule's "
+                  f"price is not removed by emptying the cell)")
+    for k, t, lv in flag_diffs:
+        print(f"  !! out_is_enabled differs: {_key_label(k)} is {t} on the Modifier Rule tab and {lv} in the "
+              f"live menu — Part 2 does not switch rules on or off (ask Wonka in Notes → Wonka)")
     if tab_conflicts:
         print(f"  Edited differently on the Modifier Rule and Fried Specialty tabs (NOT applied): "
               f"{len(tab_conflicts)}")
@@ -3029,11 +3256,13 @@ def cmd_apply(args):
     # (inline approval). See guardrails G9/G10 and the "ACE-native gating" section.
     print()
     print(f"{'#'*60}")
-    print("# NEXT STEP — STAGE A DRAFT (do NOT commit proactively)")
+    print("# NEXT STEP — STAGE A DRAFT (do NOT commit proactively) — part2.md steps 2d-5")
     print("#   1. Reverse-patch the TSV from this xlsx (bridge to-tsv).")
-    print("#   2. wsheet validate <dir> --level full   (must exit 0)")
-    print("#   3. .venv/bin/python scripts/part2_report.py <dir>   (report from JSON)")
+    print("#   2. .venv/bin/python scripts/part2_check.py <edited report> raw.xlsx <dir>")
+    print("#      (must exit 0 — exit 1: do NOT validate / stage; paste its list and ask)")
+    print("#   3. wsheet validate <dir> --level full   (must exit 0)")
     print("#   4. wsheet draft create <dir> --name \"...\"   ← stage the draft")
+    print("#   5. .venv/bin/python scripts/part2_report.py <dir> --draft-id <uuid>   (report from JSON)")
     print("#   STOP and report the staged draft. Commit ONLY if the user asks to")
     print("#   push to prod, via the gated `wsheet draft commit` (inline approval).")
     print(f"{'#'*60}")

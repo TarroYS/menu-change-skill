@@ -7,7 +7,7 @@ Status: Yee Sern Goh asked 2026-09-15 to proceed with a thin split of the union 
 ```
 menu-change-workflow-part1.md    # P1 compare only (~union P1 sections)
 menu-change-workflow-part2.md    # P2 apply only (~union P2 sections)
-menu-change-payload/             # UNCHANGED union bytes (scripts/refs/hooks/setup.sh)
+menu-change-payload/             # scripts/refs/hooks/setup.sh (changed since — see CHANGELOG)
 SPLIT.md                         # this file
 ```
 
@@ -25,8 +25,8 @@ Payload is the same directory for both skills. Do not embed scripts in the markd
 ## What did not change
 
 - Script bytes (fidelity lock).
-- P1 pipeline: action3 → `price_inference.py --mode apply` → (if side_pricing) compare `--report`.
-- P2 pipeline: action4 → action5 → to-tsv → (if Modifier Rule) apply → validate → staged draft.
+- P1 pipeline (today): action1 → action2 → action3 → `price_inference.py --mode apply` → compare `--report` (always) → `report_check.py` (exit 0).
+- P2 pipeline (today): specialist_requests → action4 → action5 → (if Modifier Rule / Fried Specialty tables) preflight + apply → to-tsv → `part2_check.py` (exit 0) → validate → staged draft → part2_report.
 - Kickoff is still restaurant + paper menu (P1) or edited report (P2) — not “run this zip”.
 
 ## Approve / next

@@ -31,6 +31,17 @@ What it does:
       - Auto-discovers ALL variant columns from the Menu Preview header row.
       - Writes to any column the OCR JSON specifies, regardless of cuisine.
       - See `_detect_extra_variants()` for the rationale and history.
+
+    Dishes that are not live (2026-11-18):
+      - The Menu Preview lists every dish of the system that has a price; its
+        'dish_status' tab names the ones that are not live (switched off). The
+        paper is matched against the LIVE dishes exactly as before (a priced
+        dish in no dish group is live).
+      - A paper name that fits no live dish (or fits one only by a loose
+        rule) is then compared with the not-live names — a HINT only: nothing
+        is written on the grey row and the item keeps its place (P1 as before,
+        or the live dish). The 'Not Live Matches' sheet lists the hints →
+        Questionnaire P-OFF asks about each such dish.
 """
 
 import argparse
@@ -878,6 +889,40 @@ def read_absolute_cells(path: str) -> Dict[Tuple[str, str], dict]:
     wb.close()
     return out
 
+def read_unlisted(path: str) -> List[str]:
+    """Names of the dishes with no value in any size (action1 'unlisted' tab,
+    2026-11-18): not listed in the system, not in the report. Only used for a
+    hint on a P1 row — a printed name that fits one is not a new dish."""
+    wb = load_workbook(path, read_only=True)
+    out = []
+    if 'unlisted' in wb.sheetnames:
+        for r in list(wb['unlisted'].iter_rows(values_only=True))[1:]:
+            if r and r[0] and str(r[0]).strip() not in out:
+                out.append(str(r[0]).strip())
+    wb.close()
+    return out
+
+def read_dish_status(path: str) -> Dict[str, dict]:
+    """dish → {'live', 'status', 'detail'} from the Menu Preview's 'dish_status'
+    tab (action1, 2026-11-18): the dishes that are in the system but not live
+    (switched off) and the live ones with a note. Empty for an older Menu Preview without the tab — every dish is live."""
+    wb = load_workbook(path, read_only=True)
+    out = {}
+    if 'dish_status' in wb.sheetnames:
+        rows = list(wb['dish_status'].iter_rows(values_only=True))
+        hdr = [str(c).strip() if c else '' for c in rows[0]] if rows else []
+        col = {h: i for i, h in enumerate(hdr)}
+        for r in rows[1:]:
+            def _g(h):
+                i = col.get(h)
+                return str(r[i]).strip() if i is not None and i < len(r) and r[i] is not None else ''
+            if _g('Dish Name'):
+                out.setdefault(_g('Dish Name'), {'live': _g('Live').lower() != 'no', 'status': _g('Status'),
+                                                 'detail': _g('Detail')})
+    wb.close()
+    return out
+
+
 def read_side_rule_dishes(path: str) -> Dict[str, Tuple[int, str]]:
     """dish → (priced rule count, sample modifiers) from the Menu Preview's
     'side_rules' tab (action1): dishes priced with side-combo modifier rules.
@@ -1014,7 +1059,17 @@ def build_2b(ocr_path: str, path_2a: str, dict_path: str = None, output_path: st
     warnings = validate_json(ocr) + not_prices
     p_headers, price_rows, m_headers, mod_rows = read_2a(path_2a)
     absolute_cells = read_absolute_cells(path_2a)
-    variant_style = detect_variant_style(p_headers, price_rows)
+    # Dishes that are in the system but NOT live (switched off — action1
+    # 'dish_status'). The paper is matched against the
+    # live dishes exactly as before; only an item that matched none of them is
+    # then compared with these for a hint (see _off_hint).
+    dish_status = read_dish_status(path_2a)
+    off_set = {d for d, st in dish_status.items() if not st['live']}
+    _nc = p_headers.index('Dish Name:Primary') if 'Dish Name:Primary' in p_headers else 1
+    live_rows = [price_rows[0]] + [r for r in price_rows[1:]
+                                   if not (len(r) > _nc and r[_nc] and str(r[_nc]).strip() in off_set)] \
+        if price_rows else price_rows
+    variant_style = detect_variant_style(p_headers, live_rows)
 
     equiv = {}
     if dict_path:
@@ -1027,11 +1082,16 @@ def build_2b(ocr_path: str, path_2a: str, dict_path: str = None, output_path: st
     code_index = _load_dish_codes_from_workbook(path_2a)
 
     name_col = p_headers.index('Dish Name:Primary') if 'Dish Name:Primary' in p_headers else 1
-    sys_names = []
+    sys_names = []          # the live dishes — what the paper is matched against
+    off_names = []          # in the system, not live — second pass only
+    unlisted_names = read_unlisted(path_2a)     # no value in any size: a hint on a P1 row only
     for r in price_rows[1:]:
         if len(r) > name_col and r[name_col]:
             n = str(r[name_col]).strip()
-            if n and n not in sys_names:
+            if n and n in off_set:
+                if n not in off_names:
+                    off_names.append(n)
+            elif n and n not in sys_names:
                 sys_names.append(n)
 
     ocr_index = defaultdict(dict)
@@ -1046,6 +1106,7 @@ def build_2b(ocr_path: str, path_2a: str, dict_path: str = None, output_path: st
 
     match_log = []
     unmatched = []
+    off_matches = []        # P-OFF: printed on the paper, the system dish is not live
     flagged_code_matches = []  # P4: code matched but name similarity too low
     inferred_routings = []  # P-COLUMN: paper variant blank in system, routed to the one populated column
     unplaced_prices = []    # P-SIZE: a printed price for a size the system dish does not have
@@ -1202,6 +1263,33 @@ def build_2b(ocr_path: str, path_2a: str, dict_path: str = None, output_path: st
                 if match: return match
         return None
 
+    def _off_hint(cands, prices, section_name, raw_name, kind, live=''):
+        """Does a paper name fit a system dish that is NOT live (switched off)?
+        Only a HINT (2026-11-18, after review):
+        nothing is written on the grey row and the paper item keeps its place
+        (P1, or the live dish it was compared with) — a generic not-live name
+        ("Chicken", "Steak" …) must never swallow printed items. Questionnaire
+        P-OFF names the dish, each printed item it may be, and where it went.
+        kind: 'P1' (not matched — its P1 row), 'part' (one half of a compound
+        name whose other half matched a live dish), 'loose' (compared with a
+        live dish found by a loose rule while this name is exact). → [dish]."""
+        hits = []
+        for cand in cands:
+            m = resolve_name(cand, off_names, equiv) if off_names else None
+            if not m or m[0] in hits:
+                continue
+            hits.append(m[0])
+            off_matches.append({'section': section_name, 'paper_name': raw_name, 'system': m[0],
+                                'method': m[1], 'prices': dict(prices), 'kind': kind, 'live': live,
+                                'p1': f'P1-{len(unmatched) + 1}' if kind == 'P1' else ''})
+        return hits
+
+    def _unlisted_hint(name):
+        """A P1 name that fits a dish the system has with no value in any size
+        (not listed): a hint only — never matched, never written."""
+        m = resolve_name(name, unlisted_names, equiv) if unlisted_names else None
+        return [m[0]] if m else []
+
     def _process_item(raw_menu_name, prices, section_name, original_code=None):
         # Tier 1 Cleansing
         cleaned_name = _clean_ocr_noise(raw_menu_name)
@@ -1234,6 +1322,7 @@ def build_2b(ocr_path: str, path_2a: str, dict_path: str = None, output_path: st
 
         candidates = split_compound_item(cleaned_name) if is_compound else [cleaned_name]
         any_matched = False
+        missed = []             # candidates that matched no live dish
         
         for cand in candidates:
             match = resolve_name(cand, sys_names, equiv)
@@ -1249,13 +1338,22 @@ def build_2b(ocr_path: str, path_2a: str, dict_path: str = None, output_path: st
                     match_log.append({'menu': cand, 'system': sys_name, 'method': f'section_prefix+{method}', 'original': raw_menu_name, 'code': active_code, 'paper_code': paper_code, 'clean_name': cleaned_name, 'code_slots': sorted(remapped_prices.keys())})
                     _record(sys_name, remapped_prices, section_name, raw_menu_name)
                     any_matched = True
-                    
+                else:
+                    missed.append(cand)
+
+        if any_matched and missed:
+            # "Pork or Chicken …": one half is a live dish, the other may be a
+            # dish that is not live (it used to vanish without a word) — a hint
+            _off_hint(missed, remapped_prices, section_name, raw_menu_name, 'part')
+
         if not any_matched:
             # §2.6 — strict unique-substring auto-match before giving up.
             uniq = _unique_substring_match(cleaned_name, sys_names)
             if uniq:
                 match_log.append({'menu': cleaned_name, 'system': uniq, 'method': 'unique_substring', 'original': raw_menu_name, 'code': active_code, 'paper_code': paper_code, 'clean_name': cleaned_name, 'code_slots': sorted(remapped_prices.keys())})
                 _record(uniq, remapped_prices, section_name, raw_menu_name)
+                # the exact name may be a dish that is not live ("Egg Roll" vs live "Vegetable Egg Roll")
+                _off_hint([cleaned_name], remapped_prices, section_name, raw_menu_name, 'loose', uniq)
                 return
             # CODE TIE-BREAKER: name resolution
             # produced no candidate. Consult the code as a last resort, but ONLY
@@ -1277,7 +1375,13 @@ def build_2b(ocr_path: str, path_2a: str, dict_path: str = None, output_path: st
                             'code': active_code,
                             'prices': remapped_prices,
                         })
-            unmatched.append({'section': section_name, 'name': raw_menu_name, 'clean_name': cleaned_name, 'code': active_code, 'prices': remapped_prices})
+            # not matched: P1 exactly as before. A whole name that fits a dish that is
+            # not live gets a hint (a compound name split in parts does not: its parts
+            # are too generic — "Steak / Chicken")
+            hint = [] if is_compound else _off_hint([cleaned_name], remapped_prices, section_name,
+                                                    raw_menu_name, 'P1')
+            unmatched.append({'section': section_name, 'name': raw_menu_name, 'clean_name': cleaned_name, 'code': active_code, 'prices': remapped_prices, 'off_hint': hint,
+                              'unlisted_hint': [] if is_compound or hint else _unlisted_hint(cleaned_name)})
 
     def _process_single(cand_name, prices, section_name, code, original_raw_name, paper_code=None):
         match = resolve_name(cand_name, sys_names, equiv)
@@ -1297,8 +1401,11 @@ def build_2b(ocr_path: str, path_2a: str, dict_path: str = None, output_path: st
                 if uniq:
                     match_log.append({'menu': cand_name, 'system': uniq, 'method': 'unique_substring', 'original': original_raw_name, 'code': code, 'paper_code': paper_code, 'clean_name': cand_name, 'code_slots': sorted(prices.keys())})
                     _record(uniq, prices, section_name, original_raw_name)
+                    _off_hint([cand_name], prices, section_name, original_raw_name, 'loose', uniq)
                     return
-                unmatched.append({'section': section_name, 'name': original_raw_name, 'clean_name': cand_name, 'code': code, 'prices': prices})
+                hint = _off_hint([cand_name], prices, section_name, original_raw_name, 'P1')
+                unmatched.append({'section': section_name, 'name': original_raw_name, 'clean_name': cand_name, 'code': code, 'prices': prices, 'off_hint': hint,
+                                  'unlisted_hint': [] if hint else _unlisted_hint(cand_name)})
 
     def _resolve_section(sec_name: str) -> str:
         key = sec_name.strip().lower()
@@ -1561,8 +1668,17 @@ def build_2b(ocr_path: str, path_2a: str, dict_path: str = None, output_path: st
         if suggestion:
             ws_u.cell(row=i+1, column=6, value=suggestion)
         
-        if item.get('code'):
-             ws_u.cell(row=i+1, column=7, value=f"Extracted Code: {item['code']}")
+        notes_u = [f"Extracted Code: {item['code']}"] if item.get('code') else []
+        for d_ in item.get('off_hint') or []:
+            st_ = dish_status.get(d_, {})
+            notes_u.append(f"The system has a dish '{d_}' that is NOT live ({st_.get('status', 'not live')}) — "
+                           f"if the paper means it, it is not a new dish: see Questionnaire P-OFF")
+        for d_ in item.get('unlisted_hint') or []:
+            notes_u.append(f"The system has a dish '{d_}' with no price in any size (so it is not listed, and not "
+                           f"on Dish Item) — if the paper means it, it is not a new dish: write its price(s) in "
+                           f"Notes → Wonka on this row (do not add a second dish of that name)")
+        if notes_u:
+            ws_u.cell(row=i+1, column=7, value=' · '.join(notes_u))
 
     # P4: Flagged code matches — low name confidence, needs specialist review
     p4_start = len(unmatched) + 2
@@ -1757,6 +1873,29 @@ def build_2b(ocr_path: str, path_2a: str, dict_path: str = None, output_path: st
         for col, w in (('A', 24), ('B', 40), ('C', 16), ('D', 10), ('E', 70), ('F', 30)):
             ws_up.column_dimensions[col].width = w
 
+    # ── Not Live Matches sheet (P-OFF passthrough) ───────────────
+    # Paper names that fit a system dish that is not live (switched off) —
+    # HINTS only: nothing was written on the grey
+    # row, the paper item kept its place (Kind P1 = its P1 row, see Questionnaire;
+    # part = half of a compound name whose other half matched a live dish;
+    # loose = it was compared with the live dish in 'Compared With', found by a
+    # loose rule). action3 asks about each dish in Questionnaire P-OFF.
+    if off_matches:
+        ws_off = wb.create_sheet('Not Live Matches')
+        for ci, h in enumerate(['Dish Name', 'Paper Name', 'Menu Section', 'Prices', 'Match', 'Status',
+                                'Detail', 'Kind', 'Questionnaire', 'Compared With'], 1):
+            ws_off.cell(row=1, column=ci, value=h).font = HEADER_FONT
+        for ri, m in enumerate(off_matches, 2):
+            st = dish_status.get(m['system'], {})
+            for ci, val in enumerate([m['system'], m['paper_name'], m['section'],
+                                      ', '.join(f"{k}=${v:.2f}" for k, v in m['prices'].items()),
+                                      m['method'], st.get('status', ''), st.get('detail', ''),
+                                      m['kind'], m['p1'], m['live']], 1):
+                ws_off.cell(row=ri, column=ci, value=val)
+        for col, w in (('A', 38), ('B', 38), ('C', 22), ('D', 30), ('E', 16), ('F', 26), ('G', 70),
+                       ('H', 8), ('I', 14), ('J', 38)):
+            ws_off.column_dimensions[col].width = w
+
     wb.save(output_path)
     wb.close()
 
@@ -1787,6 +1926,8 @@ def build_2b(ocr_path: str, path_2a: str, dict_path: str = None, output_path: st
         'variant_style': variant_style,
         'absolute_held': absolute_held,
         'side_sections': [name for name, _c, _i in fs_blocks],
+        'off_matches': off_matches,
+        'not_live_dishes': len(off_names),
     }
 
 
@@ -1939,6 +2080,16 @@ def main():
         for u in result['unplaced_prices'][:10]:
             print(f"    - {u['dish_name']} [{u['paper_variant']}] {_fmt(u['price'])}")
     print(f"  Unmatched menu items (P1): {result['unmatched_menu']}")
+    if result.get('not_live_dishes'):
+        print(f"  System dishes that are not live (switched off / no price on its own row): "
+              f"{result['not_live_dishes']} — matched only when the paper item fits no live dish")
+    if result.get('off_matches'):
+        print(f"  Paper names that fit a dish that is NOT live (P-OFF asks; nothing written on the grey row): "
+              f"{len(result['off_matches'])}")
+        for m in result['off_matches'][:15]:
+            where = {'P1': f"stays {m['p1']}", 'part': 'part of a compound name',
+                     'loose': f"compared with live \"{m['live']}\""}.get(m['kind'], m['kind'])
+            print(f"    - \"{m['paper_name']}\" ~ \"{m['system']}\" ({m['method']}; {where})")
     print(f"  Flagged code matches (P4): {result['flagged_code_matches']}")
     print(f"  System items without match: {result['unmatched_2a']}")
     print(f"  Name resolutions: {len(result['match_log'])}")

@@ -28,6 +28,17 @@ class _Empty:
 
 EMPTY = _Empty()
 
+
+class _BlankRef(_Empty):
+    """What INDEX returns for an empty cell: a reference to it. Inside a formula
+    it behaves like the empty cell ("" in text, 0 in arithmetic, ="" is TRUE);
+    as the RESULT of a cell's formula a spreadsheet (Excel) shows 0 — a number."""
+    def __repr__(self):
+        return 'BLANKREF'
+
+
+BLANKREF = _BlankRef()
+
 _TOKEN = re.compile(r"""
     (?P<ws>\s+)
   | (?P<str>"(?:[^"]|"")*")
@@ -54,7 +65,7 @@ def _tokens(src):
 
 
 def _num(v):
-    if v is EMPTY:
+    if isinstance(v, _Empty):
         return 0.0
     if isinstance(v, bool):
         return 1.0 if v else 0.0
@@ -67,7 +78,7 @@ def _num(v):
 
 
 def _text(v):
-    if v is EMPTY or v is None:
+    if isinstance(v, _Empty) or v is None:
         return ''
     if isinstance(v, bool):
         return 'TRUE' if v else 'FALSE'
@@ -77,13 +88,13 @@ def _text(v):
 
 
 def _cmp(a, b, op):
-    if a is EMPTY and isinstance(b, str):
+    if isinstance(a, _Empty) and isinstance(b, str):
         a = ''
-    if b is EMPTY and isinstance(a, str):
+    if isinstance(b, _Empty) and isinstance(a, str):
         b = ''
-    if a is EMPTY:
+    if isinstance(a, _Empty):
         a = 0.0
-    if b is EMPTY:
+    if isinstance(b, _Empty):
         b = 0.0
     na, nb = isinstance(a, (int, float)) and not isinstance(a, bool), isinstance(b, (int, float)) and not isinstance(b, bool)
     if na and nb:
@@ -281,7 +292,7 @@ def _func(name, args):
                 v = a()
                 if isinstance(v, _Range):           # a range: numbers only (text / empty skipped)
                     vals += [float(x) for x in v if isinstance(x, (int, float)) and not isinstance(x, bool)]
-                elif v is not EMPTY:
+                elif not isinstance(v, _Empty):
                     vals.append(_num(v))
             return (max if name == 'MAX' else min)(vals) if vals else 0.0
         return f
@@ -311,13 +322,13 @@ def _func(name, args):
                 raise XLError('#VALUE!')
             return float(pos + 1)
         return f
-    if name == 'INDEX':                         # INDEX(column range, n); an empty cell reads 0
+    if name == 'INDEX':                         # INDEX(column range, n); an empty cell: a blank reference
         def f():
             rng, n = args[0](), int(_num(args[1]()))
             vals = list(rng) if isinstance(rng, _Range) else [rng]
             if n < 1 or n > len(vals):
                 raise XLError('#REF!')
-            return 0.0 if vals[n - 1] is None else vals[n - 1]
+            return BLANKREF if vals[n - 1] is None else vals[n - 1]
         return f
     if name == 'MATCH':                         # MATCH(value, range, 0): exact, text case-insensitive
         def f():
@@ -340,7 +351,7 @@ def _func(name, args):
 def _truth(v):
     if isinstance(v, bool):
         return v
-    if v is EMPTY:
+    if isinstance(v, _Empty):
         return False
     if isinstance(v, (int, float)):
         return v != 0
@@ -388,6 +399,8 @@ def evaluate(wb, ws, formula, depth=0):
     out = p.expr()()
     if p.i != len(p.t):
         raise ValueError(f'trailing tokens in {formula!r}')
+    if out is BLANKREF:                 # a formula whose result is a reference to an empty cell shows 0
+        return 0.0
     return '' if out is EMPTY else out
 
 

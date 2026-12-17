@@ -18,6 +18,14 @@ Script default is `--mode suggest` (no Dish Item writes). This workflow uses **`
 
 A dish group is priced as a family: dishes that shared an old price almost always share the new one.
 
+**Dishes that are not live are left out (2026-11-18).** The Menu Preview lists every dish the system lists (a
+dish with no value in any size is not listed; $0.00 is a price); its `dish_status` tab names the ones that are
+not live — switched off ("unavailable all day"; rarely: no price on its own row) (grey rows on Dish Item,
+Questionnaire P-OFF). A priced dish in no dish group is live and compared with the paper, but it is left out
+of the inference too: `(not in a dish group)` is a label, not a family — two such dishes at the same old price
+share no dish group, so neither is guessed from the other. Nothing is inferred for them and they are
+never a donor: their rows are blanked for the analysis. A dish with a time window (lunch hours) is live.
+
 ```
 Chicken with Broccoli     $8.95 → $9.95   (printed — donor)
 Chicken with Cashew Nut   $8.95 → ?       (not printed — recipient)

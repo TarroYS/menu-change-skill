@@ -2,7 +2,9 @@
 
 Carried over from a claude.ai session (2026-09-28). Maintainer: **Yee Sern**, Senior Menu Change Specialist, Wonders (KL). Not the original author of these scripts; design intent often has to be reconstructed from the code.
 
-**Current state (2026-10-16):** v4.5 — the Modifier Rule and Fried Specialty tabs are built whenever Fried Specialty dishes are priced per dish on their sides, printed on the paper or not; the Fried Specialty tab is now editable price tables (FULL PRICE / PRICE DIFFERENCE / ABSOLUTE PRICE) with Notes → Wonka, and Part 2 reads them (§3, §6 M). **Committed.** `main` is always the latest version (the maintainer, 2026-10-21); the original v4.3 is tagged `v4.3`, and branches `v4.4` / `v4.5` mark those versions. GitHub remote: `origin` = github.com/TarroYS/menu-change-skill (private). The skill package is `menu-change-skill-v4_5-part1and2.zip` (same layout as the v4.3 / v4.4 zips, built from the commit — not in git).
+**Current state (2026-11-18):** v4.6 — three reports from teammates, all fixed (§5e): the report now lists every dish, modifier and priced rule the system lists ($0.00 is a price; NO value = not listed, so such an item is left out; switched-off dishes are grey rows + Questionnaire P-OFF; a priced dish in no dish group is live; $0.00 modifiers are ordinary rows — the maintainer's rules and decisions of 2026-11-18, §6 O / X / Y / Z), and Part 2 no longer loses a change without a word. Two new scripts act as guards and share no code with the scripts they check: `report_check.py` (last step of Part 1: the raw against the finished report) and `part2_check.py` (after to-tsv: the edited report against the patched TSVs). Three independent reviews (Part 1, Part 2, the inclusion rule) and a docs-vs-code review found more; all fixed — among them a regression in the first design (a printed item could be swallowed by a not-live dish of the same generic name on real ER87669: now hints only). Remaining items: §6 N, P–W, AA. **Committed 2026-12-16** on branch `v4.6-completeness`; it goes into `main` through a pull request (the branch rule asks for one approval). The skill package is `menu-change-skill-v4_6-part1and2.zip` (same layout as before, built from the commit — not in git). Just before that the maintainer reported that a dish closed for some dates ("unavailable all day" with a date range) goes missing from the report: true for v4.3–v4.5.1, which drop every dish that has any availability row, and fixed here (such a dish is live; checked on real dated rows). The version before this one is v4.5.1 (Benny Lee, 2026-10-21: Fried Specialty sides at the same price share a column). Wonka keeps running the v4.5.1 zip until a new kickoff file names the v4.6 zip and its sha256.
+
+**Earlier (2026-10-16):** v4.5 — the Modifier Rule and Fried Specialty tabs are built whenever Fried Specialty dishes are priced per dish on their sides, printed on the paper or not; the Fried Specialty tab is now editable price tables (FULL PRICE / PRICE DIFFERENCE / ABSOLUTE PRICE) with Notes → Wonka, and Part 2 reads them (§3, §6 M). **Committed.** `main` is always the latest version (the maintainer, 2026-10-21); the original v4.3 is tagged `v4.3`, and branches `v4.4` / `v4.5` mark those versions. GitHub remote: `origin` = github.com/TarroYS/menu-change-skill (public: the maintainer's decision, 2026-12-16 — anyone can read what is pushed there, so no real menu data, no secrets). The skill package is `menu-change-skill-v4_5-part1and2.zip` (same layout as the v4.3 / v4.4 zips, built from the commit — not in git).
 
 **Earlier (2026-10-05):** the maintainer answered every open question (§6). Built: **dish codes** (§5c — a Dish Code tab in the report; Part 2 writes only the codes the specialist confirmed), **Party Tray formula per dish group** (§6 B), a clear stop for reports that lost their hidden data (§6 G). An independent review of that work found 7 problems (one high: a paper column pasted with its header lost its codes) — all fixed, each pinned by a check (§5c). Two different prices printed for one size are now asked, never picked (§6 K). `tests/run_all.sh` → ALL CHECKS OK (§7). **Committed** on branch `v4.4` (local repo, no remote; `main` = the v4.3 baseline); the skill package is `menu-change-skill-v4_4-part1and2.zip` (same layout as the v4.3 zip, built from the commit — not in git). Still open: §6 C (a live end-to-end run before rollout), §6 L (a count-prefixed paper name).
 
@@ -20,8 +22,8 @@ Carried over from a claude.ai session (2026-09-28). Maintainer: **Yee Sern**, Se
 menu-change-workflow-part1.md   thin skill: compare (OCR → Price Comparison Report)
 menu-change-workflow-part2.md   thin skill: apply (edited report → staged draft)
 menu-change-payload/
-  scripts/        13 Python scripts (the pipeline)
-  references/     ocr-prompt, cuisine modules, price-inference, wsheet guide
+  scripts/        15 Python scripts (the pipeline + the two checks: report_check, part2_check)
+  references/     ocr-prompt, cuisine modules, price-inference, tested-restaurants
   hooks/          stop-gate hook
   MANIFEST.txt    file list + "fidelity lock" note + v4.3 amendment
 CHANGELOG.md, SPLIT.md          (SPLIT.md is a 2026-09-15 draft note; its
@@ -29,11 +31,11 @@ CHANGELOG.md, SPLIT.md          (SPLIT.md is a 2026-09-15 draft note; its
 tests/                          synthetic fixtures + pass/fail checks (run_all.sh)
 ```
 
-**Part 1:** wsheet fetch → `bridge to-xlsx` → `action1` (Menu Preview = "2a", system prices, + `absolute_pricing` tab) → vision OCR → `ocr_sanity_check` → `action2` (OCR Output = "2b", paper prices) → `action3` (2a vs 2b → Price Comparison Report) → `price_inference --mode apply` (purple fills) → if multi-column pricing: `modifier_rule_pricing preflight` + `compare --report`.
+**Part 1:** wsheet fetch → `bridge to-xlsx` → `action1` (Menu Preview = "2a", system prices, + `absolute_pricing` tab) → vision OCR → `ocr_sanity_check` → `action2` (OCR Output = "2b", paper prices) → `action3` (2a vs 2b → Price Comparison Report) → `price_inference --mode apply` (purple fills) → `modifier_rule_pricing compare --report` (always since v4.5; `preflight` when it builds its tabs). → **last, always: `report_check raw.xlsx report.xlsx`** (v4.6: must exit 0 — everything in the system is in the report).
 
-**Part 2:** edited report → `specialist_requests` (struck dish names + Questionnaire Notes → Wonka, into part2_summary.json) → `action4` (Final Review) → `action5` (Final Raw: dish_item, modifier_item) → §2c `modifier_rule_pricing preflight final_raw.xlsx` + `apply <report> final_raw.xlsx -o final_raw.xlsx` (v4.4: on action5's output) → `bridge to-tsv` → `validate` → `price_queue_gate` → `wsheet draft create` → Wonka carries out the specialist requests (§4b) → `part2_report.py`.
+**Part 2:** edited report → `specialist_requests` (struck dish names + Questionnaire Notes → Wonka, into part2_summary.json) → `action4` (Final Review) → `action5` (Final Raw: dish_item, modifier_item) → §2c `modifier_rule_pricing preflight final_raw.xlsx` + `apply <report> final_raw.xlsx -o final_raw.xlsx` (v4.4: on action5's output) → `bridge to-tsv` → **`part2_check <edited report> raw.xlsx <dir>`** (v4.6: must exit 0 — every change is in the TSVs or has a reason on record) → `validate` → `price_queue_gate` → `wsheet draft create` → Wonka carries out the specialist requests (§4b) → `part2_report.py`.
 
-Report colours: blue = increase, pink = decrease, green = confirmed no change, **purple = inferred** (callback item), apricot/orange = specialist edit, **dark grey = `x` (remove this price)**. Strikethrough on a Dish Item dish name = make it permanently unavailable. Every price is a plain number.
+Report colours: blue = increase, pink = decrease, green = confirmed no change, **purple = inferred** (callback item), apricot/orange = specialist edit, **dark grey = `x` (remove this price)**. **Grey italic dish name = in the system but not live** (switched off, rarely no price on its own row — Questionnaire P-OFF; a dish with no value in any size is not in the report, a priced dish in no dish group is live). Strikethrough on a Dish Item dish name = make it permanently unavailable. Every price is a plain number.
 
 ---
 
@@ -198,6 +200,73 @@ Requested by the maintainer ("do self-audits and find bugs on the latest build")
 - A typed TRUE / FALSE in a price cell shows as an edit (apricot); Part 2 ignores it as not a price.
 - to-tsv protects the x / new-price cells of a TSV dir re-fetched since to-xlsx (exit 1); other cells take the xlsx's value. part2.md: always re-fetch into a FRESH dir.
 
+## 5e. Nothing left out, nothing lost (2026-11-18) — DONE
+
+Teammates reported: (1) the report misses dishes / dish groups; (2) the maintainer worried about other gaps;
+(3) Part 2 sometimes does not apply a change that is in the Excel. CHANGELOG v4.6 has the user-facing list.
+What a maintainer needs to know:
+
+**How a real export marks availability.** `dish_item` has a `root` id column and a `mutant` id column. A
+dish's first row carries both. An availability entry (`wprop.entity_mutant.availability_times[]`: `kind`,
+`start_time`, `end_time`, `start_date`, `end_date`, `day_of_week`, `reason`) sits on a LATER row that
+repeats the root id and has no mutant id. `unavailable_all_day` with no dates = switched off for good;
+`available_range` = a time window (lunch); a dated `unavailable_all_day` = closed on those dates only (one day or a
+range; the row stays in the list after the dates have passed). The maintainer's holiday closes (set-unavailable notes,
+2026-12-15) add two rows to each dish: an undated `available_all_day` and the dated close. modifier_item and
+variant rows work the same way. The test fixtures before v4.6 had none of this — every fixture dish had one
+row — which is how "exactly one root row" survived as an inclusion rule (it had been reverse-engineered from
+the system's own Menu Preview export, which leaves those dishes out).
+
+**Design.**
+- **The system's rule (the maintainer):** $0.00 is a price — available, at no charge; NO value = not
+  listed. So `action1` lists every dish with a value in some size on any of its rows (its first row, a
+  later row / version, or another dish of the name) and every modifier item with a value; the rest is left
+  out (as in v4.5.1), counted in its printout and in report_check's block.
+- Status per listed dish (`dish_status` tab of the Menu Preview): `unavailable` (not live), rarely `no
+  price` (no price on its own row while another version / namesake has one — not live, so nothing from the
+  paper lands on the row Part 2 writes); `limited availability`, `several versions`, `name used by several
+  dishes`, `prices on a later row` (live, with a note). A priced dish in no dish group is LIVE, listed under
+  `(not in a dish group)`, last, and compared with the paper. Not-live rows follow the live ones inside each
+  dish group, so the old rows keep their relative order.
+- `action1`: a dish's cells show its FIRST row (the row action5 writes); a price on a later row of the
+  dish (another version, a continuation row) goes into its `dish_status` detail / hover note. A dish whose
+  every dish group is switched off is not live either.
+- `action2` matches the paper against live dishes with the unchanged pipeline; `_off_hint` then compares
+  what is left (and an exact name that only matched loosely) with the not-live names — a HINT only: the
+  item keeps its P1 row exactly as before, nothing is written on a grey row. (The first design wrote the
+  paper prices on the grey row; on real ER87669 generic not-live names — "Chicken", "Steak" — swallowed
+  printed items and lost a price. The review caught it.) The match universe of the first pass only grew
+  by the dishes that are live and were wrongly dropped (time windows).
+- `action3` shows not-live rows grey, keeps them out of the match rate, asks in P-OFF. Modifier Summary =
+  old block, then the $0.00 rows (ordinary visible rows — no label row, no fold; the maintainer's
+  decision). `Price Rules` is built from the Menu Preview's
+  `price_rules` tab; compare marks which rules sit on the Modifier Rule tab (by raw sheet row).
+- `price_inference` blanks not-live rows before the analysis (row numbers stay aligned with the report) —
+  and the rows under `(not in a dish group)`: live, compared with the paper, but no family to infer from
+  (without this, T1 proposed one no-group dish's new price for an unrelated one at the same old price).
+- Part 2 holds, never guesses: an emptied cell, something that is not a price on one copy of a dish, a
+  price typed into FULL PRICE, a refused cell in a shared column, a deleted size column or Modifier Rule
+  row — each holds its price / rule and is reported. A valid edit made in the right place still wins.
+  Never read, always reported: a cell typed on the Price Rules tab (hidden `_ref:` baselines, red rule) or
+  on the raw `Modifier` tab. Also reported: priced dishes with no row in the report (`rows_missing` — a dish with no value is
+  never counted: Part 1 leaves it out), a
+  later row / another version of a dish (never written), an emptied `out_is_enabled`.
+- `report_check.py` and `part2_check.py` re-derive everything from the files (raw / report / TSVs) and
+  only read the other scripts' part2_summary.json for the REASONS. report_check also checks that what the
+  sheets SHOW equals their hidden copies, and the grey rows against its own reading of availability (dish
+  and dish group). part2_check accepts only a reason about the very value asked for, compares every cell of
+  the three patched tabs (not only prices), and exits 2 (never a traceback) when it cannot check. If one of them fails where the scripts
+  are right, fix the check — but first assume the scripts are wrong: both were silent for months.
+
+**Known limits (deliberate).**
+- Price rules outside the Fried Specialty pattern are listed (Price Rules tab) but not editable in the
+  report; Part 2 lists each rule that still prices a changed modifier (`rule_followups`) and Wonka settles
+  it. See §6 N.
+- A dish with several versions (mutants) or a name shared by two dishes: the report shows the first; the
+  row's note names the others' prices. Part 2 writes the first only and says so.
+- Chinese-name edits, and anything typed on the Questionnaire outside Notes → Wonka, the Price Inference
+  tab or the Summary, are not read and not detected (no baseline there).
+
 ## 5c. Dish codes — BUILT (2026-10-05)
 
 **How it works now** (CHANGELOG "v4.4 (cont. 4)"):
@@ -245,8 +314,48 @@ Source: Wonka's brief (`~/Downloads/dish-codes.md`) + the scripts + the real raw
 - **L. OPEN:** a count-prefixed paper name ("2 Egg Rolls") matches the single dish ("Egg Roll"), and its
   price is proposed as an increase (blue, not asked) — v4.3 behaviour, found in the 2026-10-05 review.
 - **M. ANSWERED (2026-10-16): Fried Specialty tab.** The specialist types into the PRICE DIFFERENCE table (and ABSOLUTE PRICE for absolute dishes), not the full-price one; only restaurants that price the sides per dish get the tables (shared Select Rice prices stay on Modifier Summary).
+- **N. OPEN (2026-11-18): should every priced modifier rule be editable in the report?** Today only the
+  Fried Specialty side rules are (decision M). The others are listed on the Price Rules tab; a change goes
+  through Notes → Wonka, and Part 2 asks about each rule that still prices a modifier the specialist
+  changed. Real exports: ER87669 has 168 priced rules outside the pattern (roll toppings per dish group),
+  China Village 266 (260 modifier rules + 6 dish rules; its other 227 are on the Modifier Rule tab).
+- **O. ANSWERED (2026-11-18): $0.00 modifiers** are ordinary visible rows on Modifier Summary, after the
+  priced ones (no fold, no label row). A modifier with no value in any size is not listed (the system does
+  not list it) — the maintainer: "$0 still means available, no value equals not listed".
+- **X. ANSWERED (2026-11-18): dishes with no value in any size** are not listed (as in v4.5.1); a $0.00 dish
+  is. Rare case kept visible: no price on the dish's own row but on another version / namesake → grey `no
+  price`.
+- **Y. ANSWERED (2026-11-18): a priced dish in no dish group** is compared like a live dish (white row under
+  `(not in a dish group)`; Part 2 writes what the specialist leaves). Real: R85325's three Party Platter rows.
+- **Z. ANSWERED (2026-11-18): switched-off dishes** (`unavailable_all_day`, on a later row) stay listed as grey
+  rows with P-OFF — not dropped.
+- **P. OPEN (2026-11-18): un-striking as "make available".** A switched-off dish is shown grey; to sell it
+  again the specialist writes it in Notes → Wonka on its P-OFF row. A one-click convention (e.g. a tick
+  column) was not built — it would switch a dish on from a formatting change.
+- **Q. OPEN (2026-11-18): reports made before v4.4 (cont. 3)** have no hidden system-price mirror, so
+  `part2_check.py` cannot check them (exit 2: Wonka tells the user and stages only on their OK). 204 of the
+  214 reports in Downloads are of that kind (July–September). Part 2 itself treats them as before. Keep
+  "ask", or allow them without asking?
+- **R. OPEN (2026-11-18): a rule's time window.** A priced rule limited to some hours keeps its `times[]` on
+  continuation rows; the Price Rules tab does not show them under "Other conditions" (none in the real raws).
+- **S. OPEN (2026-11-18): places that are still neither read nor checked** — text typed in FULL PRICE's
+  "Priced as" column or Modifier Summary's "Price rules" column, a price on a dish-group header row, a
+  column added on the Modifier Rule / Fried Specialty tabs, an edited Dish Name:
+  Secondary. Worth a guard, or leave?
+- **T. OPEN (old):** a dish / modifier named exactly like money ("$5.00") becomes a number in the report
+  (action3's number display) — report_check flags it (exit 1), so it cannot ship unnoticed.
+- **U. OPEN (old):** a dish code that Excel turned into a date is written as a timestamp.
+- **V. OPEN (2026-11-18): a row added by hand with an existing dish / modifier name** is applied like an edit
+  of that item. Report it instead?
+- **W. OPEN (2026-11-18):** a modifier group with no items, and a dish group whose names have no dish_item
+  row, are not shown (report_check notes the names). Emptied Dish Code cells are now reported — the real
+  R70021 report has 18 of them from the paste of the paper block, so expect such lines.
+- **AA. OPEN (2026-12-16): a dish whose availability list holds ONLY a dated close** (no undated
+  `available_all_day` row) is shown live, with the hover note. By the maintainer's set-unavailable notes the list
+  is a whitelist, so the system keeps such a dish closed on all other days too. Real: the six dated rows of
+  R83807's older dish tab. Flag it in the report?
 - **Decided (2026-09-30):** price twins safe to follow (China Village); the two action2 items in §4 are real and stay open.
 
 ## 7. Tests
 
-`tests/run_all.sh` → must end `ALL CHECKS OK` (`PYTHON=` any python with openpyxl ≥ 3.1; `REAL_RAW=` path to R85325 adds real-data checks; `REAL_REPORT=` an older edited report). Current: party_tray 20/20, modifier_rule 51/51 (54 with R85325), price_inference rules 15/15, report 36/36 (38 with an older report), edits 67/67, audit 104/104, codes 34/34, fried_specialty 30/30 — 357 checks, 362 with both real files. Against v4.3: 16/20, 11/51, 4/15, report crashes, 13/51, 24/96, codes crashes, fried_specialty crashes (1/8). `tests/lib/xlformula.py` evaluates the report's formulas and sheet rules (agrees with LibreOffice). Fixture R99904 copies China Village's structure; the real China Village export (`~/Downloads/ER81988 CHINA VILLAGE.xlsx`) is not in the repo. See `tests/README.md`.
+`tests/run_all.sh` → must end `ALL CHECKS OK` (`PYTHON=` any python with openpyxl ≥ 3.1; `REAL_RAW=` path to R85325 adds real-data checks; `REAL_REPORT=` an older edited report). Current: party_tray 20/20, modifier_rule 51/51 (54 with R85325), price_inference rules 15/15, report 36/36 (38 with an older report), edits 68/68, audit 104/104, codes 34/34, fried_specialty 50/50, completeness 92/92 — 470 checks, 475 with both real files. Mutation check of v4.6: 128 single reverts, each makes a check fail. Against v4.3: 16/20, 11/51, 4/15, report crashes, 13/51, 24/96, codes crashes, fried_specialty crashes (1/8). `tests/lib/xlformula.py` evaluates the report's formulas and sheet rules (agrees with LibreOffice). Fixture R99904 copies China Village's structure; the real China Village export (`~/Downloads/ER81988 CHINA VILLAGE.xlsx`) is not in the repo. See `tests/README.md`.

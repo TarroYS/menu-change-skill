@@ -17,4 +17,5 @@ fail=0
 "$PY" audit/check_audit.py "$B" || fail=1
 "$PY" codes/check_codes.py "$B" || fail=1
 "$PY" fried_specialty/check_fried_specialty.py "$B" || fail=1
+"$PY" completeness/check_completeness.py "$B" || fail=1
 if [ $fail = 0 ]; then echo "ALL CHECKS OK"; else echo "CHECKS FAILED"; exit 1; fi
